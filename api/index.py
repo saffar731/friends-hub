@@ -3,10 +3,14 @@ import json
 import time
 import uuid
 import hashlib
+from pathlib import Path
 import requests
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_file
 
-app = Flask(__name__, static_folder="../static")
+BASE_DIR = Path(__file__).resolve().parent.parent
+STATIC_DIR = BASE_DIR / "static"
+
+app = Flask(__name__, static_folder=str(STATIC_DIR))
 
 
 def resolve_blob_token() -> str:
@@ -160,9 +164,12 @@ def save_data(data):
         return False
 
 
-@app.route("/")
+@app.route("/", methods=["GET"])
 def serve_index():
-    return send_from_directory(app.static_folder, "index.html")
+    index_file = STATIC_DIR / "index.html"
+    if not index_file.exists():
+        return jsonify({"error": "index.html not found", "static_dir": str(STATIC_DIR)}), 404
+    return send_file(index_file)
 
 
 @app.route("/api/health", methods=["GET"])
@@ -171,6 +178,8 @@ def health():
         "ok": True,
         "blob_configured": bool(BLOB_TOKEN),
         "blob_store_expected": "friends-hub",
+        "static_dir": str(STATIC_DIR),
+        "index_exists": (STATIC_DIR / "index.html").exists(),
     })
 
 
@@ -219,6 +228,7 @@ def login():
         "username": display_name,
         "role": info["role"],
         "last_seen": int(time.time() * 1000),
+        "offline": False,
     }
 
     data.setdefault("messages", []).append({
