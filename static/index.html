@@ -438,7 +438,7 @@
         <button class="icon-btn" id="close-call-modal" style="width:28px;height:28px;">✕</button>
       </div>
       <p style="font-size:12px;color:var(--muted);margin-bottom:12px;">
-        Vercel Python routes don't host live WebRTC signaling. Share a Jitsi room link in chat so everyone joins the same call.
+        Share a Jitsi room link in chat so everyone joins the same call.
       </p>
       <div class="field">
         <label for="call-room-input">Room URL</label>
@@ -738,8 +738,8 @@
         localStorage.setItem('friends_hub_user', JSON.stringify(currentUser));
         applyTheme(data.theme);
         openChat();
-      } catch {
-        loginError.textContent = 'Could not reach server.';
+      } catch (err) {
+        loginError.textContent = `Could not reach server (${err.message || 'network error'}).`;
       } finally {
         loginBtn.disabled = false;
       }
