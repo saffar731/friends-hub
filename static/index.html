@@ -1,0 +1,1259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Friends Hub</title>
+  <script src="https://safwaticons.netlify.app/main.js"></script>
+  <style>
+    :root {
+      --bg: #0b141a;
+      --surface: #111b21;
+      --surface-2: #202c33;
+      --border: #2a3942;
+      --accent: #00a884;
+      --mine-bg: #005c4b;
+      --text: #e9edef;
+      --muted: #8696a0;
+      --danger: #ef4444;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Poppins', sans-serif; }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    #login-view {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 32px 26px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+    }
+
+    .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+    .brand-icon {
+      width: 42px; height: 42px; border-radius: 12px;
+      background: var(--accent); display: grid; place-items: center; color: #fff;
+    }
+    .subtitle { color: var(--muted); font-size: 12.5px; margin-bottom: 22px; }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+    .field input {
+      width: 100%; padding: 11px 14px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--bg);
+      color: var(--text); font-size: 14px; outline: none;
+    }
+    .field input:focus { border-color: var(--accent); }
+
+    .btn {
+      width: 100%; padding: 11px 14px; border: none; border-radius: 10px;
+      background: var(--accent); color: #fff; font-size: 14px; font-weight: 500;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      text-decoration: none;
+    }
+    .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    .btn-danger { background: #dc2626; border-color: #dc2626; color: #fff; }
+    #login-error { margin-top: 10px; font-size: 12px; color: var(--danger); text-align: center; min-height: 16px; }
+    #id-hint { font-size: 11.5px; color: var(--accent); margin-top: 4px; min-height: 16px; }
+
+    #chat-view { display: none; width: 100vw; height: 100vh; grid-template-columns: 280px 1fr; }
+
+    .sidebar {
+      background: var(--surface); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; padding: 16px;
+    }
+    .sidebar-header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
+    }
+    .section-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin-bottom: 8px; }
+    .users-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .user-item {
+      display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+      border-radius: 10px; background: var(--surface-2); font-size: 13px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; flex-shrink: 0; }
+    .role-badge { font-size: 10px; background: var(--accent); color: #fff; padding: 1px 6px; border-radius: 8px; margin-left: auto; }
+
+    .chat-main { display: flex; flex-direction: column; height: 100vh; position: relative; }
+    .chat-header {
+      padding: 12px 18px; background: var(--surface); border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .icon-btn {
+      background: var(--surface-2); color: var(--text); border: none;
+      width: 36px; height: 36px; border-radius: 50%; cursor: pointer;
+      display: grid; place-items: center;
+    }
+    .icon-btn.active { background: var(--accent); color: #fff; }
+
+    .sos-btn {
+      background: #dc2626 !important; color: #fff !important;
+      animation: sos-pulse 2s infinite;
+    }
+    @keyframes sos-pulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.5); }
+      50% { box-shadow: 0 0 0 7px rgba(220, 38, 38, 0); }
+    }
+
+    .search-wrap {
+      display: flex; align-items: center; gap: 6px; background: var(--surface-2);
+      border: 1px solid var(--border); border-radius: 20px; padding: 4px 12px;
+    }
+    .search-wrap:focus-within { border-color: var(--accent); }
+    .search-wrap input {
+      background: transparent; border: none; color: var(--text); font-size: 13px; outline: none; width: 150px;
+    }
+    .search-wrap .clear-search {
+      background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px; display: none;
+    }
+    .search-count { font-size: 11px; color: var(--accent); white-space: nowrap; }
+    mark.search-hit { background: var(--accent); color: #fff; border-radius: 3px; padding: 0 2px; }
+
+    #pinned-banner {
+      display: none; align-items: center; gap: 10px; padding: 10px 18px;
+      background: rgba(0, 168, 132, 0.14); border-bottom: 1px solid var(--border); font-size: 13px;
+    }
+    #pinned-banner .pin-icon { color: var(--accent); font-size: 18px; }
+    #pinned-banner .pin-body { flex: 1; min-width: 0; }
+    #pinned-banner .pin-label {
+      font-size: 10.5px; font-weight: 600; color: var(--accent);
+      text-transform: uppercase; letter-spacing: 0.05em;
+    }
+    #pinned-banner .pin-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .messages {
+      flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 10px;
+      background-color: var(--bg);
+      background-image: radial-gradient(rgba(255,255,255,0.04) 1px, transparent 1px);
+      background-size: 22px 22px;
+    }
+
+    .msg {
+      max-width: 72%; padding: 8px 12px 6px; border-radius: 12px;
+      background: var(--surface-2); align-self: flex-start; position: relative;
+      box-shadow: 0 1px 2px rgba(0,0,0,0.25);
+    }
+    .msg.mine { background: var(--mine-bg); align-self: flex-end; }
+    .msg.system {
+      align-self: center; background: rgba(0,168,132,0.12); border: 1px solid rgba(0,168,132,0.3);
+      color: var(--text); font-size: 12px; max-width: 90%; text-align: center;
+    }
+    .msg.emergency {
+      max-width: 88%; width: fit-content; align-self: center;
+      background: rgba(239, 68, 68, 0.16) !important;
+      border: 2px solid var(--sos-color, #ef4444);
+      border-radius: 14px; padding: 12px 16px;
+    }
+    .msg.emergency .msg-sender {
+      display: flex !important; align-items: center; gap: 6px;
+      color: var(--sos-color, #ef4444); font-size: 12px;
+      text-transform: uppercase; letter-spacing: 0.04em;
+    }
+    .msg.emergency .msg-text { font-size: 15px; font-weight: 600; }
+    .msg.deleted { font-style: italic; opacity: 0.65; }
+
+    .msg-sender { font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 2px; }
+    .msg.mine .msg-sender { display: none; }
+
+    .reply-quote {
+      background: rgba(0,0,0,0.22); border-left: 3px solid var(--accent);
+      padding: 4px 8px; border-radius: 6px; margin-bottom: 5px; font-size: 11.5px; color: var(--muted);
+    }
+
+    .msg-media { max-width: 100%; max-height: 280px; border-radius: 8px; margin-top: 4px; display: block; }
+    .voice-audio { width: 240px; max-width: 100%; height: 36px; margin-top: 4px; border-radius: 8px; }
+    .msg-text { font-size: 13.5px; word-break: break-word; line-height: 1.4; }
+    .msg-meta {
+      display: flex; align-items: center; justify-content: flex-end; gap: 4px;
+      font-size: 10px; color: rgba(233,237,239,0.65); margin-top: 3px;
+    }
+    .tick-btn {
+      background: none; border: none; color: rgba(233, 237, 239, 0.65);
+      cursor: pointer; font-size: 11px; padding: 0 2px;
+    }
+    .tick-btn.seen { color: #53bdeb; }
+
+    .msg-actions {
+      position: absolute; top: 6px; right: 6px; z-index: 5;
+      display: none; gap: 4px;
+      background: var(--surface); border: 1px solid var(--border);
+      padding: 2px 6px; border-radius: 14px;
+    }
+    .msg:hover .msg-actions,
+    .msg:focus-within .msg-actions { display: flex; }
+    .msg-actions button {
+      background: none; border: none; cursor: pointer; font-size: 13px; color: var(--text);
+    }
+
+    .reactions-bar { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+    .reaction-pill { background: rgba(0,0,0,0.3); border-radius: 10px; padding: 1px 6px; font-size: 11px; }
+
+    #typing-indicator {
+      min-height: 22px; padding: 2px 18px 6px; font-size: 12px;
+      color: var(--accent); background: var(--bg); display: flex; align-items: center; gap: 6px;
+    }
+    .typing-dots span {
+      display: inline-block; width: 5px; height: 5px; margin-right: 2px;
+      background: var(--accent); border-radius: 50%; animation: blink 1.2s infinite ease-in-out both;
+    }
+    .typing-dots span:nth-child(2) { animation-delay: 0.2s; }
+    .typing-dots span:nth-child(3) { animation-delay: 0.4s; }
+    @keyframes blink {
+      0%, 80%, 100% { transform: scale(0.6); opacity: 0.4; }
+      40% { transform: scale(1); opacity: 1; }
+    }
+
+    #reply-preview {
+      display: none; padding: 8px 18px; background: var(--surface-2);
+      border-top: 1px solid var(--border); align-items: center; justify-content: space-between;
+      font-size: 12px;
+    }
+    .composer {
+      position: relative; padding: 10px 14px; background: var(--surface);
+      border-top: 1px solid var(--border); display: flex; align-items: center; gap: 8px;
+    }
+    .composer input[type="text"] {
+      flex: 1; padding: 11px 14px; border-radius: 20px; border: none;
+      background: var(--surface-2); color: var(--text); font-size: 14px; outline: none;
+    }
+
+    #recording-bar {
+      display: none; flex: 1; align-items: center; gap: 10px;
+      background: var(--surface-2); padding: 8px 14px; border-radius: 20px; font-size: 13px;
+    }
+    .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; animation: pulse 1s infinite; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+    #emoji-picker {
+      display: none; position: absolute; bottom: 66px; left: 14px; width: 290px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5); z-index: 50; overflow: hidden;
+    }
+    .emoji-tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--surface-2); }
+    .emoji-tab {
+      flex: 1; background: none; border: none; padding: 8px 0; cursor: pointer;
+      font-size: 16px; opacity: 0.6; border-bottom: 2px solid transparent;
+    }
+    .emoji-tab.active { opacity: 1; border-bottom-color: var(--accent); }
+    .emoji-grid {
+      display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px;
+      padding: 10px; max-height: 200px; overflow-y: auto;
+    }
+    .emoji-cell {
+      background: none; border: none; font-size: 20px; padding: 4px;
+      border-radius: 8px; cursor: pointer;
+    }
+    .emoji-cell:hover { background: var(--surface-2); transform: scale(1.15); }
+
+    #theme-modal, #receipts-modal, #admin-modal, #emergency-modal, #call-modal {
+      display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.72);
+      align-items: center; justify-content: center; z-index: 120;
+    }
+    .modal-card {
+      width: 92%; max-width: 390px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 20px;
+    }
+    .modal-card h3 { margin-bottom: 12px; font-size: 16px; }
+    .color-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; font-size: 13px; }
+    .receipt-item {
+      display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+      background: var(--surface-2); border-radius: 8px; font-size: 13px; margin-bottom: 6px;
+    }
+
+    .admin-card {
+      width: 92%; max-width: 440px; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 16px; padding: 20px;
+    }
+    .admin-member {
+      display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+      background: var(--surface-2); border-radius: 10px; margin-bottom: 8px; font-size: 13px;
+    }
+    .admin-member-top { display: flex; align-items: center; justify-content: space-between; }
+    .admin-member-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .btn-sm {
+      padding: 5px 10px; font-size: 11.5px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer;
+    }
+    .btn-sm:hover { border-color: var(--accent); }
+    .muted-badge {
+      font-size: 10.5px; color: #f87171; background: rgba(239, 68, 68, 0.15);
+      padding: 2px 7px; border-radius: 8px;
+    }
+
+    @media (max-width: 720px) {
+      #chat-view { grid-template-columns: 1fr; }
+      .sidebar { display: none; }
+      .search-wrap input { width: 90px; }
+      #emoji-picker { width: calc(100vw - 28px); }
+    }
+  </style>
+</head>
+<body>
+
+  <div id="login-view">
+    <div class="brand">
+      <div class="brand-icon"><span class="material-symbols-outlined">forum</span></div>
+      <h1>Friends Hub</h1>
+    </div>
+    <p class="subtitle">Enter your assigned User ID and create/enter your secret password.</p>
+
+    <div class="field">
+      <label for="userid-input">User ID</label>
+      <input type="text" id="userid-input" placeholder="e.g. UserAradhya" />
+      <div id="id-hint"></div>
+    </div>
+
+    <div class="field">
+      <label for="username-input">Display Name (optional)</label>
+      <input type="text" id="username-input" placeholder="Leave blank to use your default name" />
+    </div>
+
+    <div class="field">
+      <label for="password-input" id="pw-label">Secret Password</label>
+      <input type="password" id="password-input" placeholder="Min 4 characters" />
+    </div>
+
+    <button class="btn" id="login-btn">
+      <span class="material-symbols-outlined">lock_open</span>
+      Enter Friends Hub
+    </button>
+    <div id="login-error"></div>
+  </div>
+
+  <div id="chat-view">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <strong>Friends Hub</strong>
+        <button class="icon-btn" id="logout-btn" title="Logout">
+          <span class="material-symbols-outlined">logout</span>
+        </button>
+      </div>
+      <div class="section-label">Online (<span id="online-count">0</span>)</div>
+      <div class="users-list" id="users-list"></div>
+    </aside>
+
+    <main class="chat-main">
+      <header class="chat-header">
+        <div>
+          <strong># friends-group</strong>
+          <div style="font-size:11px;color:var(--muted);" id="me-badge"></div>
+        </div>
+        <div class="header-actions">
+          <div class="search-wrap">
+            <span class="material-symbols-outlined" style="font-size:18px;color:var(--muted);">search</span>
+            <input type="text" id="search-input" placeholder="Search chat..." autocomplete="off" />
+            <span class="search-count" id="search-count"></span>
+            <button type="button" class="clear-search" id="clear-search" title="Clear search">✕</button>
+          </div>
+          <button type="button" class="icon-btn" id="voice-call-btn" title="Start Voice Call Room">
+            <span class="material-symbols-outlined">call</span>
+          </button>
+          <button type="button" class="icon-btn" id="video-call-btn" title="Start Video Call Room">
+            <span class="material-symbols-outlined">videocam</span>
+          </button>
+          <button class="icon-btn sos-btn" id="sos-btn" title="Emergency Message (Everyone)">
+            <span class="material-symbols-outlined">emergency</span>
+          </button>
+          <button class="icon-btn" id="notif-btn" title="Enable Notifications & Sound">
+            <span class="material-symbols-outlined" id="notif-icon">notifications_off</span>
+          </button>
+          <button class="icon-btn" id="theme-btn" title="Appearance (Admin)" style="display:none;">
+            <span class="material-symbols-outlined">palette</span>
+          </button>
+          <button class="icon-btn" id="admin-btn" title="Admin Controls (Safwat)" style="display:none;">
+            <span class="material-symbols-outlined">admin_panel_settings</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="pinned-banner">
+        <span class="material-symbols-outlined pin-icon">keep</span>
+        <div class="pin-body">
+          <div class="pin-label">Pinned Announcement</div>
+          <div class="pin-text" id="pinned-text"></div>
+        </div>
+        <button class="icon-btn" id="unpin-btn" title="Unpin" style="display:none;width:28px;height:28px;">✕</button>
+      </div>
+
+      <div class="messages" id="messages"></div>
+      <div id="typing-indicator"></div>
+
+      <div id="reply-preview">
+        <span id="reply-text"></span>
+        <button class="icon-btn" style="width:24px;height:24px;" id="cancel-reply">✕</button>
+      </div>
+
+      <form class="composer" id="chat-form">
+        <input type="file" id="media-input" accept="image/*,video/*" hidden />
+        <button type="button" class="icon-btn" id="attach-btn" title="Upload Photo/Video">
+          <span class="material-symbols-outlined">attach_file</span>
+        </button>
+
+        <button type="button" class="icon-btn" id="emoji-btn" title="Insert Emoji">
+          <span class="material-symbols-outlined">mood</span>
+        </button>
+        <div id="emoji-picker">
+          <div class="emoji-tabs" id="emoji-tabs"></div>
+          <div class="emoji-grid" id="emoji-grid"></div>
+        </div>
+
+        <input type="text" id="msg-input" placeholder="Type a message..." autocomplete="off" />
+
+        <div id="recording-bar">
+          <span class="rec-dot"></span>
+          <span id="rec-timer">00:00</span>
+          <span style="color:var(--muted);font-size:12px;">Recording voice note...</span>
+          <button type="button" class="icon-btn" id="cancel-rec-btn" style="margin-left:auto;width:30px;height:30px;color:#ef4444;" title="Cancel">
+            <span class="material-symbols-outlined">delete</span>
+          </button>
+        </div>
+
+        <button type="button" class="icon-btn" id="mic-btn" title="Record Voice Note">
+          <span class="material-symbols-outlined">mic</span>
+        </button>
+        <button type="submit" class="icon-btn" id="send-btn" style="background:var(--accent);color:#fff;" title="Send">
+          <span class="material-symbols-outlined">send</span>
+        </button>
+      </form>
+    </main>
+  </div>
+
+  <!-- CALL ROOM MODAL -->
+  <div id="call-modal">
+    <div class="modal-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+        <h3 id="call-modal-title" style="margin:0;">Start Call Room</h3>
+        <button class="icon-btn" id="close-call-modal" style="width:28px;height:28px;">✕</button>
+      </div>
+      <p style="font-size:12px;color:var(--muted);margin-bottom:12px;">
+        Vercel Python routes don't host live WebRTC signaling. Share a Jitsi room link in chat so everyone joins the same call.
+      </p>
+      <div class="field">
+        <label for="call-room-input">Room URL</label>
+        <input type="text" id="call-room-input" />
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button class="btn" id="post-call-link">Post Room Link to Chat</button>
+        <a class="btn btn-ghost" id="open-call-tab" target="_blank" rel="noopener noreferrer">Open Room in New Tab</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- EMERGENCY MODAL -->
+  <div id="emergency-modal">
+    <div class="modal-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+        <h3 style="margin:0;color:#ef4444;display:flex;align-items:center;gap:6px;">
+          <span class="material-symbols-outlined">emergency</span>
+          Emergency Message
+        </h3>
+        <button class="icon-btn" id="close-emergency" style="width:28px;height:28px;">✕</button>
+      </div>
+      <div class="field">
+        <label for="sos-text">Your Alert Message</label>
+        <input type="text" id="sos-text" maxlength="200" placeholder="EMERGENCY! Please check the chat right now!" />
+      </div>
+      <div class="color-row">
+        <label for="sos-color">Alert Highlight Color</label>
+        <input type="color" id="sos-color" value="#ef4444" />
+      </div>
+      <div class="color-row" style="margin-bottom:16px;">
+        <label for="sos-sound">Play Urgent Alarm Sound</label>
+        <input type="checkbox" id="sos-sound" checked />
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button class="btn btn-danger" id="send-sos-now">
+          <span class="material-symbols-outlined">campaign</span>
+          Send Emergency Alert Now
+        </button>
+        <button class="btn btn-ghost" id="save-sos-preset">
+          <span class="material-symbols-outlined">save</span>
+          Save My Custom Preset
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADMIN THEME MODAL -->
+  <div id="theme-modal">
+    <div class="modal-card">
+      <h3>Website Appearance</h3>
+      <div class="color-row"><label>Accent Color</label><input type="color" id="pick-accent" value="#00a884" /></div>
+      <div class="color-row"><label>Chat Background</label><input type="color" id="pick-bg" value="#0b141a" /></div>
+      <div class="color-row"><label>Panels / Header</label><input type="color" id="pick-surface" value="#111b21" /></div>
+      <div style="display:flex;gap:8px;margin-top:14px;">
+        <button class="btn" id="save-theme">Apply Globally</button>
+        <button class="btn btn-ghost" id="close-theme">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- READ RECEIPTS MODAL -->
+  <div id="receipts-modal">
+    <div class="modal-card">
+      <h3>Read by</h3>
+      <div id="receipts-list" style="max-height:240px;overflow-y:auto;margin-bottom:12px;"></div>
+      <button class="btn btn-ghost" id="close-receipts">Close</button>
+    </div>
+  </div>
+
+  <!-- ADMIN CONTROLS MODAL -->
+  <div id="admin-modal">
+    <div class="admin-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
+        <h3 style="font-size:16px;">Admin Controls</h3>
+        <button class="icon-btn" id="close-admin" style="width:28px;height:28px;">✕</button>
+      </div>
+      <div id="admin-members-list" style="max-height:280px;overflow-y:auto;margin-bottom:14px;"></div>
+      <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+        <button class="btn btn-danger" id="clear-chat-btn">
+          <span class="material-symbols-outlined">delete_sweep</span>
+          Clear Entire Chat History
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const loginView = document.getElementById('login-view');
+    const chatView = document.getElementById('chat-view');
+    const useridInput = document.getElementById('userid-input');
+    const usernameInput = document.getElementById('username-input');
+    const passwordInput = document.getElementById('password-input');
+    const pwLabel = document.getElementById('pw-label');
+    const idHint = document.getElementById('id-hint');
+    const loginError = document.getElementById('login-error');
+    const loginBtn = document.getElementById('login-btn');
+    const logoutBtn = document.getElementById('logout-btn');
+    const meBadge = document.getElementById('me-badge');
+    const usersList = document.getElementById('users-list');
+    const onlineCount = document.getElementById('online-count');
+    const messagesEl = document.getElementById('messages');
+    const typingIndicator = document.getElementById('typing-indicator');
+    const chatForm = document.getElementById('chat-form');
+    const msgInput = document.getElementById('msg-input');
+    const attachBtn = document.getElementById('attach-btn');
+    const mediaInput = document.getElementById('media-input');
+    const replyPreview = document.getElementById('reply-preview');
+    const replyText = document.getElementById('reply-text');
+    const cancelReply = document.getElementById('cancel-reply');
+    const searchInput = document.getElementById('search-input');
+    const clearSearchBtn = document.getElementById('clear-search');
+    const searchCount = document.getElementById('search-count');
+    const emojiBtn = document.getElementById('emoji-btn');
+    const emojiPicker = document.getElementById('emoji-picker');
+    const emojiTabs = document.getElementById('emoji-tabs');
+    const emojiGrid = document.getElementById('emoji-grid');
+    const notifBtn = document.getElementById('notif-btn');
+    const notifIcon = document.getElementById('notif-icon');
+    const themeBtn = document.getElementById('theme-btn');
+    const themeModal = document.getElementById('theme-modal');
+    const adminBtn = document.getElementById('admin-btn');
+    const adminModal = document.getElementById('admin-modal');
+    const adminMembersList = document.getElementById('admin-members-list');
+    const receiptsModal = document.getElementById('receipts-modal');
+    const receiptsList = document.getElementById('receipts-list');
+    const sosBtn = document.getElementById('sos-btn');
+    const emergencyModal = document.getElementById('emergency-modal');
+    const sosTextInput = document.getElementById('sos-text');
+    const sosColorInput = document.getElementById('sos-color');
+    const sosSoundInput = document.getElementById('sos-sound');
+    const voiceCallBtn = document.getElementById('voice-call-btn');
+    const videoCallBtn = document.getElementById('video-call-btn');
+    const callModal = document.getElementById('call-modal');
+    const callModalTitle = document.getElementById('call-modal-title');
+    const callRoomInput = document.getElementById('call-room-input');
+    const openCallTab = document.getElementById('open-call-tab');
+
+    let currentUser = null;
+    let pollTimer = null;
+    let heartbeatTimer = null;
+    let replyTo = null;
+    let lastHash = '';
+    let allMessages = [];
+    let searchQuery = '';
+    let lastSeenMsgId = null;
+    let notifEnabled = localStorage.getItem('friends_hub_notif') === 'true';
+    let audioCtx = null;
+    let activeCallMode = 'video';
+    let myEmergencyPreset = {
+      text: 'EMERGENCY! Please check the chat right now!',
+      color: '#ef4444',
+      sound: true,
+    };
+
+    function updateNotifUI() {
+      if (notifEnabled) {
+        notifBtn.classList.add('active');
+        notifIcon.textContent = 'notifications_active';
+        notifBtn.title = 'Notifications & Sound: ON (click to mute)';
+      } else {
+        notifBtn.classList.remove('active');
+        notifIcon.textContent = 'notifications_off';
+        notifBtn.title = 'Notifications & Sound: OFF (click to enable)';
+      }
+    }
+    updateNotifUI();
+
+    function playChime() {
+      try {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const now = audioCtx.currentTime;
+        const osc1 = audioCtx.createOscillator();
+        const gain1 = audioCtx.createGain();
+        osc1.type = 'sine';
+        osc1.frequency.setValueAtTime(587.33, now);
+        gain1.gain.setValueAtTime(0.001, now);
+        gain1.gain.exponentialRampToValueAtTime(0.18, now + 0.015);
+        gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+        osc1.connect(gain1);
+        gain1.connect(audioCtx.destination);
+        osc1.start(now);
+        osc1.stop(now + 0.15);
+
+        const osc2 = audioCtx.createOscillator();
+        const gain2 = audioCtx.createGain();
+        osc2.type = 'sine';
+        osc2.frequency.setValueAtTime(880.0, now + 0.09);
+        gain2.gain.setValueAtTime(0.001, now + 0.09);
+        gain2.gain.exponentialRampToValueAtTime(0.16, now + 0.11);
+        gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+        osc2.connect(gain2);
+        gain2.connect(audioCtx.destination);
+        osc2.start(now + 0.09);
+        osc2.stop(now + 0.29);
+      } catch {}
+    }
+
+    function playEmergencyAlarm() {
+      try {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const now = audioCtx.currentTime;
+        [0, 0.25].forEach(offset => {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(760, now + offset);
+          osc.frequency.linearRampToValueAtTime(1040, now + offset + 0.16);
+          gain.gain.setValueAtTime(0.001, now + offset);
+          gain.gain.exponentialRampToValueAtTime(0.14, now + offset + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.19);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(now + offset);
+          osc.stop(now + offset + 0.2);
+        });
+      } catch {}
+    }
+
+    function showDesktopNotification(msg) {
+      if (!('Notification' in window) || Notification.permission !== 'granted') return;
+      if (!document.hidden && document.hasFocus()) return;
+      const body = msg.text || (msg.type === 'video' ? 'Sent a video' : msg.type === 'image' ? 'Sent a photo' : 'Sent a voice message');
+      const n = new Notification(`${msg.username} • Friends Hub`, { body, tag: 'friends-hub-msg', renotify: true });
+      n.onclick = () => { window.focus(); n.close(); };
+    }
+
+    notifBtn.addEventListener('click', async () => {
+      if (!notifEnabled) {
+        if ('Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+        notifEnabled = true;
+        localStorage.setItem('friends_hub_notif', 'true');
+        updateNotifUI();
+        playChime();
+      } else {
+        notifEnabled = false;
+        localStorage.setItem('friends_hub_notif', 'false');
+        updateNotifUI();
+      }
+    });
+
+    useridInput.addEventListener('blur', async () => {
+      const uid = useridInput.value.trim();
+      if (!uid) { idHint.textContent = ''; return; }
+      try {
+        const res = await fetch('/api/check-id', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: uid }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          idHint.style.color = '#ef4444';
+          idHint.textContent = data.error;
+        } else {
+          idHint.style.color = '#00a884';
+          idHint.textContent = data.has_password
+            ? `Hi ${data.name}! Enter your existing password.`
+            : `Hi ${data.name}! Create a secret password to lock your ID.`;
+          pwLabel.textContent = data.has_password ? 'Enter Secret Password' : 'Create Secret Password';
+        }
+      } catch {}
+    });
+
+    const saved = localStorage.getItem('friends_hub_user');
+    if (saved) {
+      currentUser = JSON.parse(saved);
+      openChat();
+    }
+
+    loginBtn.addEventListener('click', async () => {
+      const user_id = useridInput.value.trim();
+      const username = usernameInput.value.trim();
+      const password = passwordInput.value.trim();
+      loginError.textContent = '';
+
+      if (!user_id || !password) {
+        loginError.textContent = 'User ID and Password are required.';
+        return;
+      }
+
+      loginBtn.disabled = true;
+      try {
+        const res = await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id, username, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          loginError.textContent = data.error || 'Login failed.';
+          return;
+        }
+        currentUser = data.user;
+        localStorage.setItem('friends_hub_user', JSON.stringify(currentUser));
+        applyTheme(data.theme);
+        openChat();
+      } catch {
+        loginError.textContent = 'Could not reach server.';
+      } finally {
+        loginBtn.disabled = false;
+      }
+    });
+
+    function openChat() {
+      loginView.style.display = 'none';
+      chatView.style.display = 'grid';
+      meBadge.textContent = `${currentUser.username} • ${currentUser.user_id}`;
+      if (currentUser.user_id === 'adminSafwat') {
+        themeBtn.style.display = 'grid';
+        adminBtn.style.display = 'grid';
+      }
+      sendHeartbeat(false);
+      fetchMessages();
+      pollTimer = setInterval(() => { if (!document.hidden) fetchMessages(); }, 4000);
+      heartbeatTimer = setInterval(() => { if (!document.hidden) sendHeartbeat(false); }, 15000);
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && currentUser) {
+        sendHeartbeat(false);
+        fetchMessages();
+      }
+    });
+
+    window.addEventListener('pagehide', () => {
+      if (!currentUser) return;
+      const payload = JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, offline: true });
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon('/api/heartbeat', new Blob([payload], { type: 'application/json' }));
+      }
+    });
+
+    logoutBtn.addEventListener('click', () => {
+      sendHeartbeat(true);
+      clearInterval(pollTimer);
+      clearInterval(heartbeatTimer);
+      localStorage.removeItem('friends_hub_user');
+      currentUser = null;
+      chatView.style.display = 'none';
+      loginView.style.display = 'block';
+    });
+
+    function applyTheme(t) {
+      if (!t) return;
+      if (t.accent) document.documentElement.style.setProperty('--accent', t.accent);
+      if (t.bg) document.documentElement.style.setProperty('--bg', t.bg);
+      if (t.surface) document.documentElement.style.setProperty('--surface', t.surface);
+    }
+
+    async function sendHeartbeat(offline = false) {
+      if (!currentUser) return;
+      try {
+        await fetch('/api/heartbeat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...currentUser, offline }),
+        });
+      } catch {}
+    }
+
+    function openCallModal(mode) {
+      activeCallMode = mode;
+      const slug = `FriendsHub-${currentUser.user_id}-${mode}`;
+      const url = `https://meet.jit.si/${slug}`;
+      callModalTitle.textContent = mode === 'voice' ? 'Start Voice Call Room' : 'Start Video Call Room';
+      callRoomInput.value = url;
+      openCallTab.href = url;
+      callModal.style.display = 'flex';
+    }
+
+    voiceCallBtn.addEventListener('click', () => openCallModal('voice'));
+    videoCallBtn.addEventListener('click', () => openCallModal('video'));
+    callRoomInput.addEventListener('input', () => { openCallTab.href = callRoomInput.value.trim() || '#'; });
+    document.getElementById('close-call-modal').addEventListener('click', () => { callModal.style.display = 'none'; });
+
+    document.getElementById('post-call-link').addEventListener('click', async () => {
+      const url = callRoomInput.value.trim();
+      if (!url || !currentUser) return;
+      const label = activeCallMode === 'voice' ? 'Voice call room' : 'Video call room';
+      await fetch('/api/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_id: currentUser.user_id,
+          username: currentUser.username,
+          text: `${label}: ${url}`,
+          type: 'text',
+        }),
+      });
+      callModal.style.display = 'none';
+      fetchMessages();
+    });
+
+    function highlightText(text, query) {
+      const safe = escapeHtml(text);
+      if (!query) return safe;
+      const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return safe.replace(new RegExp(`(${escapedQuery})`, 'gi'), '<mark class="search-hit">$1</mark>');
+    }
+
+    function renderMessages(allowAutoScroll = false) {
+      const q = searchQuery.trim().toLowerCase();
+      const filtered = q
+        ? allMessages.filter(m =>
+            (m.text && m.text.toLowerCase().includes(q)) ||
+            (m.username && m.username.toLowerCase().includes(q))
+          )
+        : allMessages;
+
+      searchCount.textContent = q ? `${filtered.length} found` : '';
+      clearSearchBtn.style.display = q ? 'inline' : 'none';
+
+      const shouldScroll = allowAutoScroll && !q &&
+        (messagesEl.scrollTop + messagesEl.clientHeight >= messagesEl.scrollHeight - 120 || !messagesEl.innerHTML);
+
+      if (q && filtered.length === 0) {
+        messagesEl.innerHTML = `<div class="msg system">No messages matching "${escapeHtml(searchQuery)}".</div>`;
+        return;
+      }
+
+      const isAdmin = currentUser && currentUser.user_id === 'adminSafwat';
+
+      messagesEl.innerHTML = filtered.map(m => {
+        if (m.type === 'system') return `<div class="msg system">${highlightText(m.text, q)}</div>`;
+        const isMine = currentUser && m.user_id === currentUser.user_id;
+        const time = new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const canDel = isMine || isAdmin;
+        const readers = Object.entries(m.read_by || {});
+        const othersReadCount = readers.filter(([uid]) => uid !== m.user_id).length;
+        const readersPayload = encodeURIComponent(JSON.stringify(readers));
+
+        if (m.type === 'emergency' && !m.deleted) {
+          const alertColor = m.alert_color || '#ef4444';
+          return `
+            <div class="msg emergency" style="--sos-color:${escapeHtml(alertColor)};">
+              <div class="msg-sender"><span class="material-symbols-outlined" style="font-size:15px;">emergency</span>SOS • ${highlightText(m.username, q)}</div>
+              <div class="msg-text">${highlightText(m.text, q)}</div>
+              <div class="msg-meta"><span>${time}</span></div>
+            </div>
+          `;
+        }
+
+        const quoteHtml = m.reply_to
+          ? `<div class="reply-quote"><strong>${escapeHtml(m.reply_to.username)}:</strong> ${escapeHtml(m.reply_to.text || 'Media')}</div>`
+          : '';
+
+        let mediaHtml = '';
+        if (m.media_url && !m.deleted) {
+          if (m.type === 'video') mediaHtml = `<video class="msg-media" src="${m.media_url}" controls></video>`;
+          else if (m.type === 'image') mediaHtml = `<img class="msg-media" src="${m.media_url}" alt="media" />`;
+          else if (m.type === 'audio') mediaHtml = `<audio class="voice-audio" src="${m.media_url}" controls preload="metadata"></audio>`;
+        }
+
+        const rxEntries = Object.values(m.reactions || {});
+        const rxHtml = rxEntries.length ? `<div class="reactions-bar">${rxEntries.map(e => `<span class="reaction-pill">${e}</span>`).join('')}</div>` : '';
+
+        return `
+          <div class="msg ${isMine ? 'mine' : ''} ${m.deleted ? 'deleted' : ''}" tabindex="0">
+            <div class="msg-actions">
+              <button type="button" onclick="reactMsg('${m.id}', '👍')">👍</button>
+              <button type="button" onclick="reactMsg('${m.id}', '❤️')">❤️</button>
+              <button type="button" onclick="reactMsg('${m.id}', '😂')">😂</button>
+              <button type="button" onclick='startReply(${JSON.stringify({id:m.id, username:m.username, text:m.text})})'>↩</button>
+              ${isAdmin && !m.deleted ? `<button type="button" onclick="pinMsg('${m.id}')" title="Pin Announcement">📌</button>` : ''}
+              ${canDel && !m.deleted ? `<button type="button" onclick="deleteMsg('${m.id}')">🗑</button>` : ''}
+            </div>
+            <div class="msg-sender">${highlightText(m.username, q)}</div>
+            ${quoteHtml}
+            ${mediaHtml}
+            ${m.text ? `<div class="msg-text">${highlightText(m.text, q)}</div>` : ''}
+            ${rxHtml}
+            <div class="msg-meta">
+              <span>${time}</span>
+              ${isMine ? `<button type="button" class="tick-btn ${othersReadCount > 0 ? 'seen' : ''}" onclick="showReceipts('${readersPayload}')">${othersReadCount > 0 ? '✓✓' : '✓'}</button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      if (shouldScroll) messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    async function fetchMessages() {
+      try {
+        const uidParam = currentUser ? `?user_id=${encodeURIComponent(currentUser.user_id)}` : '';
+        const res = await fetch(`/api/messages${uidParam}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        applyTheme(data.theme);
+        if (data.emergency_preset) myEmergencyPreset = data.emergency_preset;
+
+        const banner = document.getElementById('pinned-banner');
+        const pinnedText = document.getElementById('pinned-text');
+        const unpinBtn = document.getElementById('unpin-btn');
+        if (data.pinned_message && data.pinned_message.text) {
+          banner.style.display = 'flex';
+          pinnedText.textContent = `${data.pinned_message.username}: ${data.pinned_message.text}`;
+          unpinBtn.style.display = (currentUser && currentUser.user_id === 'adminSafwat') ? 'grid' : 'none';
+        } else {
+          banner.style.display = 'none';
+        }
+
+        const online = data.online_users || [];
+        onlineCount.textContent = online.length;
+        usersList.innerHTML = online.map(u => `
+          <div class="user-item">
+            <span class="dot"></span>
+            <span>${escapeHtml(u.username)}</span>
+            ${u.role === 'developer' ? '<span class="role-badge">DEV</span>' : ''}
+          </div>
+        `).join('');
+
+        const othersTyping = (data.typing_users || []).filter(u => !currentUser || u.user_id !== currentUser.user_id);
+        typingIndicator.innerHTML = othersTyping.length
+          ? `<span class="typing-dots"><span></span><span></span><span></span></span> ${othersTyping.map(u => escapeHtml(u.username)).join(', ')} ${othersTyping.length === 1 ? 'is' : 'are'} typing...`
+          : '';
+
+        if (data.is_muted && currentUser && currentUser.user_id !== 'adminSafwat') {
+          msgInput.disabled = true;
+          msgInput.placeholder = 'You are muted by Safwat...';
+        } else {
+          msgInput.disabled = false;
+          msgInput.placeholder = 'Type a message...';
+        }
+
+        const msgs = data.messages || [];
+        if (msgs.length > 0) {
+          const newest = msgs[msgs.length - 1];
+          if (lastSeenMsgId !== null && newest.id !== lastSeenMsgId) {
+            const isFromOther = !currentUser || newest.user_id !== currentUser.user_id;
+            if (newest.type === 'emergency' && isFromOther && !newest.deleted) {
+              if (myEmergencyPreset.sound !== false) playEmergencyAlarm();
+              showDesktopNotification({ ...newest, username: `EMERGENCY • ${newest.username}` });
+            } else if (notifEnabled && isFromOther && !newest.deleted && newest.type !== 'system') {
+              playChime();
+              showDesktopNotification(newest);
+            }
+          }
+          lastSeenMsgId = newest.id;
+        }
+
+        const newHash = JSON.stringify(msgs.map(m => m.id + m.deleted + JSON.stringify(m.reactions || {}) + Object.keys(m.read_by || {}).join(',')));
+        if (newHash === lastHash) return;
+        allMessages = msgs;
+        lastHash = newHash;
+        renderMessages(true);
+      } catch {}
+    }
+
+    sosBtn.addEventListener('click', () => {
+      sosTextInput.value = myEmergencyPreset.text || 'EMERGENCY! Please check the chat right now!';
+      sosColorInput.value = myEmergencyPreset.color || '#ef4444';
+      sosSoundInput.checked = myEmergencyPreset.sound !== false;
+      emergencyModal.style.display = 'flex';
+    });
+    document.getElementById('close-emergency').addEventListener('click', () => { emergencyModal.style.display = 'none'; });
+
+    document.getElementById('save-sos-preset').addEventListener('click', async () => {
+      const res = await fetch('/api/emergency/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: currentUser.user_id, text: sosTextInput.value.trim(), color: sosColorInput.value, sound: sosSoundInput.checked }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        myEmergencyPreset = data.preset;
+        emergencyModal.style.display = 'none';
+      }
+    });
+
+    document.getElementById('send-sos-now').addEventListener('click', async () => {
+      const res = await fetch('/api/emergency/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, text: sosTextInput.value.trim(), color: sosColorInput.value }),
+      });
+      if (res.ok) { emergencyModal.style.display = 'none'; fetchMessages(); }
+    });
+
+    window.startReply = (obj) => { replyTo = obj; replyText.textContent = `Replying to ${obj.username}: ${obj.text || 'Media'}`; replyPreview.style.display = 'flex'; msgInput.focus(); };
+    cancelReply.addEventListener('click', () => { replyTo = null; replyPreview.style.display = 'none'; });
+    window.reactMsg = async (id, emoji) => { await fetch(`/api/messages/${id}/react`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id, emoji }) }); fetchMessages(); };
+    window.deleteMsg = async (id) => { await fetch(`/api/messages/${id}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id }) }); fetchMessages(); };
+    window.pinMsg = async (msgId) => { const res = await fetch('/api/pin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id, msg_id: msgId }) }); if (res.ok) fetchMessages(); };
+    document.getElementById('unpin-btn').addEventListener('click', async () => { const res = await fetch('/api/pin/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id }) }); if (res.ok) fetchMessages(); });
+
+    window.showReceipts = (encoded) => {
+      const readers = JSON.parse(decodeURIComponent(encoded));
+      receiptsList.innerHTML = readers.length
+        ? readers.map(([uid, name]) => `<div class="receipt-item"><span class="material-symbols-outlined" style="font-size:16px;color:#53bdeb;">done_all</span><span>${escapeHtml(name)}</span><span style="margin-left:auto;font-size:11px;color:var(--muted);">${escapeHtml(uid)}</span></div>`).join('')
+        : `<div style="color:var(--muted);font-size:13px;">No one has read this yet.</div>`;
+      receiptsModal.style.display = 'flex';
+    };
+    document.getElementById('close-receipts').addEventListener('click', () => { receiptsModal.style.display = 'none'; });
+
+    let typingTimeout = null;
+    let isCurrentlyTyping = false;
+    async function sendTypingStatus(status) {
+      if (!currentUser || isCurrentlyTyping === status) return;
+      isCurrentlyTyping = status;
+      try {
+        await fetch('/api/typing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, is_typing: status }) });
+      } catch {}
+    }
+
+    msgInput.addEventListener('input', () => {
+      if (msgInput.value.trim().length > 0) {
+        sendTypingStatus(true);
+        clearTimeout(typingTimeout);
+        typingTimeout = setTimeout(() => sendTypingStatus(false), 3000);
+      } else sendTypingStatus(false);
+    });
+
+    chatForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      clearTimeout(typingTimeout);
+      sendTypingStatus(false);
+      const text = msgInput.value.trim();
+      if (!text || !currentUser) return;
+      const savedReply = replyTo;
+      msgInput.value = '';
+      replyTo = null;
+      replyPreview.style.display = 'none';
+
+      allMessages.push({
+        id: 'temp-' + Date.now(), user_id: currentUser.user_id, username: currentUser.username,
+        text, type: 'text', reply_to: savedReply, reactions: {}, read_by: { [currentUser.user_id]: currentUser.username },
+        deleted: false, timestamp: Date.now(),
+      });
+      renderMessages(true);
+
+      const res = await fetch('/api/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, text, type: 'text', reply_to: savedReply }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (err.error) alert(err.error);
+      }
+      fetchMessages();
+    });
+
+    attachBtn.addEventListener('click', () => mediaInput.click());
+    mediaInput.addEventListener('change', async () => {
+      const file = mediaInput.files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append('file', file);
+      attachBtn.disabled = true;
+      try {
+        const res = await fetch('/api/upload', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (!res.ok) { alert(data.error || 'Upload failed.'); return; }
+        const mType = file.type.startsWith('video') ? 'video' : 'image';
+        await fetch('/api/messages', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, text: msgInput.value.trim(), type: mType, media_url: data.url, reply_to: replyTo }),
+        });
+        msgInput.value = '';
+        replyTo = null;
+        replyPreview.style.display = 'none';
+        fetchMessages();
+      } finally {
+        attachBtn.disabled = false;
+        mediaInput.value = '';
+      }
+    });
+
+    const micBtn = document.getElementById('mic-btn');
+    const recordingBar = document.getElementById('recording-bar');
+    const recTimer = document.getElementById('rec-timer');
+    const cancelRecBtn = document.getElementById('cancel-rec-btn');
+    let mediaRecorder = null, audioChunks = [], recInterval = null, recSeconds = 0, cancelRecording = false;
+    const formatTime = (sec) => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+
+    function resetRecordingUI() {
+      clearInterval(recInterval);
+      recordingBar.style.display = 'none';
+      msgInput.style.display = 'block';
+      attachBtn.style.display = 'grid';
+      emojiBtn.style.display = 'grid';
+      micBtn.innerHTML = '<span class="material-symbols-outlined">mic</span>';
+      micBtn.style.background = 'var(--surface-2)';
+      micBtn.style.color = 'var(--text)';
+      recTimer.textContent = '00:00';
+      recSeconds = 0;
+    }
+
+    micBtn.addEventListener('click', async () => {
+      if (mediaRecorder && mediaRecorder.state === 'recording') { cancelRecording = false; mediaRecorder.stop(); return; }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioChunks = [];
+        cancelRecording = false;
+        mediaRecorder = new MediaRecorder(stream);
+        mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
+        mediaRecorder.onstop = async () => {
+          stream.getTracks().forEach(t => t.stop());
+          const duration = formatTime(recSeconds);
+          resetRecordingUI();
+          if (cancelRecording || !audioChunks.length) return;
+          const mimeType = mediaRecorder.mimeType || 'audio/webm';
+          const ext = mimeType.includes('mp4') ? 'm4a' : 'webm';
+          const fd = new FormData();
+          fd.append('file', new Blob(audioChunks, { type: mimeType }), `voice_${Date.now()}.${ext}`);
+          micBtn.disabled = true;
+          try {
+            const res = await fetch('/api/upload', { method: 'POST', body: fd });
+            const data = await res.json();
+            if (!res.ok) { alert(data.error || 'Voice note upload failed.'); return; }
+            await fetch('/api/messages', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, text: `Voice message (${duration})`, type: 'audio', media_url: data.url, reply_to: replyTo }),
+            });
+            replyTo = null;
+            replyPreview.style.display = 'none';
+            fetchMessages();
+          } finally { micBtn.disabled = false; }
+        };
+        mediaRecorder.start();
+        msgInput.style.display = 'none'; attachBtn.style.display = 'none'; emojiBtn.style.display = 'none';
+        recordingBar.style.display = 'flex';
+        micBtn.innerHTML = '<span class="material-symbols-outlined">stop</span>';
+        micBtn.style.background = '#ef4444'; micBtn.style.color = '#fff';
+        recInterval = setInterval(() => { recSeconds++; recTimer.textContent = formatTime(recSeconds); }, 1000);
+      } catch { alert('Microphone access denied or unavailable.'); }
+    });
+
+    cancelRecBtn.addEventListener('click', () => { if (mediaRecorder && mediaRecorder.state === 'recording') { cancelRecording = true; mediaRecorder.stop(); } });
+
+    searchInput.addEventListener('input', () => { searchQuery = searchInput.value; renderMessages(false); });
+    clearSearchBtn.addEventListener('click', () => { searchInput.value = ''; searchQuery = ''; renderMessages(true); searchInput.focus(); });
+
+    const EMOJI_CATEGORIES = {
+      '😀': ['😀','😁','😂','🤣','😃','😄','😅','😆','😉','😊','😍','🥰','😘','😎','🤩','🤔','🤗','😐','😑','🙄','😏','😮','😴','😌','😛','😜','🤪','🥺','😭','😡','🤯','🥳','😇','🤡','👻','💀'],
+      '👍': ['👍','👎','👋','🤚','👌','✌️','🤞','🤟','🤘','🤙','👏','🙌','👐','🤲','🙏','🤝','💪','🫶','❤️','🧡','💛','💚','💙','💜','🖤','🤍','💔','❣️','💕','💞','💯','🔥','✨','⭐','⚡','🎉'],
+      '🍕': ['🍕','🍔','🍟','🌭','🍿','🍗','🍜','🍝','🍣','🍦','🍩','🍪','🎂','🍰','🍫','☕','🧋','🥤','🍻','🥂','🎮','🎧','🎤','🎬','🎨','⚽','🏀','🏏','🚀','📱','💻','🔒','🔑','✅','❌','⚠️'],
+    };
+    let activeEmojiCat = '😀';
+
+    function renderEmojiPicker() {
+      const cats = Object.keys(EMOJI_CATEGORIES);
+      emojiTabs.innerHTML = cats.map(c => `<button type="button" class="emoji-tab ${c === activeEmojiCat ? 'active' : ''}" data-cat="${c}">${c}</button>`).join('');
+      emojiGrid.innerHTML = EMOJI_CATEGORIES[activeEmojiCat].map(e => `<button type="button" class="emoji-cell" data-emoji="${e}">${e}</button>`).join('');
+      emojiTabs.querySelectorAll('.emoji-tab').forEach(btn => btn.addEventListener('click', () => { activeEmojiCat = btn.dataset.cat; renderEmojiPicker(); }));
+      emojiGrid.querySelectorAll('.emoji-cell').forEach(btn => btn.addEventListener('click', () => {
+        const emoji = btn.dataset.emoji;
+        const start = msgInput.selectionStart || msgInput.value.length;
+        const end = msgInput.selectionEnd || msgInput.value.length;
+        msgInput.value = msgInput.value.slice(0, start) + emoji + msgInput.value.slice(end);
+        msgInput.focus();
+        msgInput.selectionStart = msgInput.selectionEnd = start + emoji.length;
+        msgInput.dispatchEvent(new Event('input'));
+      }));
+    }
+
+    emojiBtn.addEventListener('click', (e) => { e.stopPropagation(); const isOpen = emojiPicker.style.display === 'block'; if (!isOpen) renderEmojiPicker(); emojiPicker.style.display = isOpen ? 'none' : 'block'; });
+    document.addEventListener('click', (e) => { if (!emojiPicker.contains(e.target) && e.target !== emojiBtn && !emojiBtn.contains(e.target)) emojiPicker.style.display = 'none'; });
+
+    themeBtn.addEventListener('click', () => themeModal.style.display = 'flex');
+    document.getElementById('close-theme').addEventListener('click', () => themeModal.style.display = 'none');
+    document.getElementById('save-theme').addEventListener('click', async () => {
+      const payload = { user_id: currentUser.user_id, accent: document.getElementById('pick-accent').value, bg: document.getElementById('pick-bg').value, surface: document.getElementById('pick-surface').value };
+      const res = await fetch('/api/theme', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      if (res.ok) { applyTheme(payload); themeModal.style.display = 'none'; }
+    });
+
+    async function loadAdminMembers() {
+      const res = await fetch('/api/admin/members', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id }) });
+      if (!res.ok) return;
+      const data = await res.json();
+      adminMembersList.innerHTML = data.members.map(m => `
+        <div class="admin-member">
+          <div class="admin-member-top">
+            <div><strong>${escapeHtml(m.name)}</strong><span style="color:var(--muted);font-size:11px;margin-left:6px;">${escapeHtml(m.user_id)}</span></div>
+            ${m.is_muted ? `<span class="muted-badge">Muted</span>` : ''}
+          </div>
+          <div class="admin-member-actions">
+            <button class="btn-sm" onclick="adminResetPw('${m.user_id}', '${escapeHtml(m.name)}')">${m.has_password ? 'Reset Password' : 'No Password Set'}</button>
+            ${m.is_muted
+              ? `<button class="btn-sm" style="border-color:var(--accent);color:var(--accent);" onclick="adminMute('${m.user_id}', 'unmute')">Unmute</button>`
+              : `<button class="btn-sm btn-danger" onclick="adminMute('${m.user_id}', 'mute')">Mute</button>`}
+          </div>
+        </div>
+      `).join('');
+    }
+
+    window.adminResetPw = async (targetId, name) => {
+      if (!confirm(`Reset password for ${name}?`)) return;
+      const res = await fetch('/api/admin/reset-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ admin_id: currentUser.user_id, target_id: targetId }) });
+      if (res.ok) { loadAdminMembers(); fetchMessages(); }
+    };
+
+    window.adminMute = async (targetId, action) => {
+      const res = await fetch('/api/admin/mute', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ admin_id: currentUser.user_id, target_id: targetId, action }) });
+      if (res.ok) { loadAdminMembers(); fetchMessages(); }
+    };
+
+    adminBtn.addEventListener('click', () => { adminModal.style.display = 'flex'; loadAdminMembers(); });
+    document.getElementById('close-admin').addEventListener('click', () => { adminModal.style.display = 'none'; });
+    document.getElementById('clear-chat-btn').addEventListener('click', async () => {
+      if (!confirm('Clear ALL messages and pinned announcements for everyone?')) return;
+      const res = await fetch('/api/admin/clear-chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ admin_id: currentUser.user_id }) });
+      if (res.ok) { adminModal.style.display = 'none'; lastHash = ''; fetchMessages(); }
+    });
+
+    function escapeHtml(str) {
+      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+  </script>
+</body>
+</html>
