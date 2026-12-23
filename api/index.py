@@ -1,31 +1,39 @@
-import os
+import base64
+import hashlib
+import hmac
 import json
+import os
+import re
+import secrets
+import threading
 import time
 import uuid
-import hashlib
+from functools import wraps
 from pathlib import Path
+
 import requests
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, g, jsonify, request, send_file
+from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
 app = Flask(__name__, static_folder=str(STATIC_DIR))
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 + 256 * 1024
 
+ADMIN_ID = "adminSafwat"
+TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 
-def resolve_blob_token() -> str:
-    direct = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
-    if direct:
-        return direct
-    for key, val in os.environ.items():
-        if key.endswith("_READ_WRITE_TOKEN") and val.strip():
-            return val.strip()
-    return ""
-
-
-BLOB_TOKEN = resolve_blob_token()
+BLOB_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
 BLOB_API_BASE = "https://blob.vercel-storage.com"
 DATA_BLOB_NAME = "friends_hub_data.json"
+
+# Signing key for session tokens. SESSION_SECRET is optional; otherwise the Blob
+# token is reused so tokens stay valid across serverless instances. Without either,
+# a random per-process key is used and sessions simply expire when the process does.
+_SIGNING_KEY = (os.environ.get("SESSION_SECRET") or BLOB_TOKEN or secrets.token_hex(32)).encode("utf-8")
 
 USER_DIRECTORY = {
     "UserAradhya": {
@@ -69,6 +77,9 @@ _session = requests.Session()
 if BLOB_TOKEN:
     _session.headers.update({"Authorization": f"Bearer {BLOB_TOKEN}"})
 
+_DATA_LOCK = threading.RLock()
+_typing_users = {}
+
 _local_store = {
     "users": {},
     "passwords": {},
@@ -86,24 +97,31 @@ _local_store = {
 }
 
 _cache_data = None
-_cache_time = 0.0
 _cached_blob_url = None
-CACHE_TTL = 2.0
 
 
-def hash_pw(pw: str) -> str:
+def hash_pw_legacy(pw: str) -> str:
     return hashlib.sha256(pw.encode("utf-8")).hexdigest()
 
 
-def load_data(force=False):
-    global _local_store, _cache_data, _cache_time, _cached_blob_url
+def is_current_hash(stored: str) -> bool:
+    return stored.startswith(("scrypt:", "pbkdf2:"))
+
+
+def verify_password(stored: str, pw: str) -> bool:
+    if is_current_hash(stored):
+        try:
+            return check_password_hash(stored, pw)
+        except ValueError:
+            return False
+    return hmac.compare_digest(stored, hash_pw_legacy(pw))
+
+
+def _load_data_fresh():
+    global _cache_data, _local_store, _cached_blob_url
 
     if not BLOB_TOKEN:
         return _local_store
-
-    now = time.time()
-    if not force and _cache_data is not None and (now - _cache_time) < CACHE_TTL:
-        return _cache_data
 
     try:
         if not _cached_blob_url:
@@ -114,30 +132,47 @@ def load_data(force=False):
             list_resp.raise_for_status()
             blobs = list_resp.json().get("blobs", [])
             if not blobs:
-                _cache_data = _local_store
-                _cache_time = now
                 return _local_store
             blobs.sort(key=lambda b: b.get("uploadedAt", ""), reverse=True)
             _cached_blob_url = blobs[0]["url"]
 
-        data_resp = _session.get(f"{_cached_blob_url}?t={int(now * 1000)}", timeout=4)
+        data_resp = _session.get(f"{_cached_blob_url}?t={int(time.time() * 1000)}", timeout=4)
         if data_resp.status_code == 404:
             _cached_blob_url = None
             return _local_store
         data_resp.raise_for_status()
-        _cache_data = data_resp.json()
-        _cache_time = now
-        return _cache_data
+        payload = data_resp.json()
+        _cache_data = payload
+        return payload
     except Exception as e:
         print(f"Blob load error: {e}")
         return _cache_data if _cache_data is not None else _local_store
 
 
+def load_data():
+    # One read per request: the auth check and the handler share the same snapshot.
+    try:
+        cached = g.get("friends_hub_data")
+    except RuntimeError:
+        cached = None
+    if cached is not None:
+        return cached
+    data = _load_data_fresh()
+    try:
+        g.friends_hub_data = data
+    except RuntimeError:
+        pass
+    return data
+
+
 def save_data(data):
-    global _local_store, _cache_data, _cache_time, _cached_blob_url
+    global _local_store, _cache_data, _cached_blob_url
     _local_store = data
     _cache_data = data
-    _cache_time = time.time()
+    try:
+        g.friends_hub_data = data
+    except RuntimeError:
+        pass
 
     if not BLOB_TOKEN:
         return True
@@ -164,29 +199,149 @@ def save_data(data):
         return False
 
 
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64d(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def make_token(user_id: str) -> str:
+    now = int(time.time())
+    payload = _b64e(json.dumps({"uid": user_id, "iat": now, "exp": now + TOKEN_TTL_SECONDS}).encode())
+    signature = _b64e(hmac.new(_SIGNING_KEY, payload.encode(), hashlib.sha256).digest())
+    return f"{payload}.{signature}"
+
+
+def verify_token(token: str):
+    if not token or "." not in token:
+        return None
+    try:
+        payload, signature = token.split(".", 1)
+        expected = _b64e(hmac.new(_SIGNING_KEY, payload.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(signature, expected):
+            return None
+        claims = json.loads(_b64d(payload))
+        now = time.time()
+        if int(claims.get("exp", 0)) < now:
+            return None
+        user_id = claims.get("uid")
+        if user_id not in USER_DIRECTORY:
+            return None
+        return user_id, int(claims.get("iat", 0))
+    except Exception:
+        return None
+
+
+def current_user_id():
+    header = request.headers.get("Authorization", "")
+    token = header[7:].strip() if header.startswith("Bearer ") else ""
+    if not token:
+        # navigator.sendBeacon cannot set headers, so heartbeat also accepts a body token.
+        body = request.get_json(silent=True)
+        if isinstance(body, dict):
+            token = str(body.get("token", "")).strip()
+    verified = verify_token(token)
+    if not verified:
+        return None
+    user_id, issued_at = verified
+    data = load_data()
+    if issued_at * 1000 < data.get("revoked_before", {}).get(user_id, 0):
+        return None
+    return user_id
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        user_id = current_user_id()
+        if not user_id:
+            return jsonify({"error": "Your session has expired. Please log in again."}), 401
+        return view(user_id, *args, **kwargs)
+
+    return wrapper
+
+
+def admin_required(view):
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        user_id = current_user_id()
+        if not user_id:
+            return jsonify({"error": "Your session has expired. Please log in again."}), 401
+        if user_id != ADMIN_ID:
+            return jsonify({"error": "Only Developer Safwat can do that."}), 403
+        return view(user_id, *args, **kwargs)
+
+    return wrapper
+
+
+def user_display_name(data, user_id: str) -> str:
+    stored = data.get("users", {}).get(user_id, {}).get("username")
+    return stored or USER_DIRECTORY.get(user_id, {}).get("name", "Friend")
+
+
+def clean_color(value, fallback: str) -> str:
+    color = str(value or "").strip()
+    return color if re.fullmatch(r"#[0-9a-fA-F]{6}", color) else fallback
+
+
+def clean_media_url(value) -> str:
+    url = str(value or "").strip()
+    if not url or len(url) > 1000:
+        return ""
+    return url if url.startswith("https://") else ""
+
+
+def clean_reply(value):
+    if not isinstance(value, dict):
+        return None
+    msg_id = str(value.get("id", ""))[:80]
+    if not msg_id:
+        return None
+    return {
+        "id": msg_id,
+        "username": str(value.get("username", ""))[:60],
+        "text": str(value.get("text", ""))[:300],
+    }
+
+
+def trim_messages(data):
+    if len(data.get("messages", [])) > 150:
+        data["messages"] = data["messages"][-150:]
+
+
+@app.after_request
+def set_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+    return response
+
+
+@app.errorhandler(413)
+def file_too_large(_error):
+    return jsonify({"error": "File is too large. Maximum size is 4 MB."}), 413
+
+
 @app.route("/", methods=["GET"])
 def serve_index():
     index_file = STATIC_DIR / "index.html"
     if not index_file.exists():
-        return jsonify({"error": "index.html not found", "static_dir": str(STATIC_DIR)}), 404
+        return jsonify({"error": "index.html not found"}), 404
     return send_file(index_file)
 
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify({
-        "ok": True,
-        "blob_configured": bool(BLOB_TOKEN),
-        "blob_store_expected": "friends-hub",
-        "static_dir": str(STATIC_DIR),
-        "index_exists": (STATIC_DIR / "index.html").exists(),
-    })
+    return jsonify({"ok": True, "blob_configured": bool(BLOB_TOKEN)})
 
 
 @app.route("/api/check-id", methods=["POST"])
 def check_id():
     body = request.get_json(silent=True) or {}
-    user_id = body.get("user_id", "").strip()
+    user_id = str(body.get("user_id", "")).strip()
     if user_id not in USER_DIRECTORY:
         return jsonify({"error": "Invalid User ID. Contact Safwat for access."}), 403
 
@@ -203,44 +358,48 @@ def check_id():
 @app.route("/api/login", methods=["POST"])
 def login():
     body = request.get_json(silent=True) or {}
-    user_id = body.get("user_id", "").strip()
-    username = body.get("username", "").strip()
-    password = body.get("password", "").strip()
+    user_id = str(body.get("user_id", "")).strip()
+    username = re.sub(r"[\x00-\x1f\x7f]", "", str(body.get("username", ""))).strip()[:40]
+    password = str(body.get("password", "")).strip()
 
     if user_id not in USER_DIRECTORY:
         return jsonify({"error": "Invalid User ID."}), 403
-    if not password or len(password) < 4:
-        return jsonify({"error": "Password must be at least 4 characters."}), 400
+    if len(password) < 4 or len(password) > 128:
+        return jsonify({"error": "Password must be between 4 and 128 characters."}), 400
 
     info = USER_DIRECTORY[user_id]
-    display_name = username if username else info["name"]
+    display_name = username or info["name"]
 
-    data = load_data(force=True)
-    passwords = data.setdefault("passwords", {})
+    with _DATA_LOCK:
+        data = load_data()
+        passwords = data.setdefault("passwords", {})
+        stored = passwords.get(user_id)
 
-    if user_id in passwords:
-        if passwords[user_id] != hash_pw(password):
-            return jsonify({"error": "Wrong password for this User ID."}), 401
-    else:
-        passwords[user_id] = hash_pw(password)
+        if stored:
+            if not verify_password(stored, password):
+                return jsonify({"error": "Wrong password for this User ID."}), 401
+            if not is_current_hash(stored):
+                passwords[user_id] = generate_password_hash(password)
+        else:
+            passwords[user_id] = generate_password_hash(password)
 
-    data.setdefault("users", {})[user_id] = {
-        "username": display_name,
-        "role": info["role"],
-        "last_seen": int(time.time() * 1000),
-        "offline": False,
-    }
+        data.setdefault("users", {})[user_id] = {
+            "username": display_name,
+            "role": info["role"],
+            "last_seen": int(time.time() * 1000),
+            "offline": False,
+        }
+        data.setdefault("messages", []).append({
+            "id": str(uuid.uuid4()),
+            "user_id": "SYSTEM",
+            "username": "Friends Hub",
+            "text": info["welcome"],
+            "type": "system",
+            "timestamp": int(time.time() * 1000),
+        })
+        trim_messages(data)
+        save_data(data)
 
-    data.setdefault("messages", []).append({
-        "id": str(uuid.uuid4()),
-        "user_id": "SYSTEM",
-        "username": "Friends Hub",
-        "text": info["welcome"],
-        "type": "system",
-        "timestamp": int(time.time() * 1000),
-    })
-
-    save_data(data)
     return jsonify({
         "ok": True,
         "user": {
@@ -248,55 +407,49 @@ def login():
             "username": display_name,
             "role": info["role"],
             "welcome": info["welcome"],
+            "token": make_token(user_id),
         },
         "theme": data.get("theme", {}),
     })
 
 
 @app.route("/api/typing", methods=["POST"])
-def set_typing():
+@login_required
+def set_typing(user_id):
     body = request.get_json(silent=True) or {}
-    user_id = body.get("user_id", "").strip()
-    username = body.get("username", "").strip()
-    is_typing = bool(body.get("is_typing", False))
+    now = int(time.time() * 1000)
 
-    if user_id not in USER_DIRECTORY:
-        return jsonify({"error": "Unauthorized."}), 403
+    for uid in [uid for uid, info in _typing_users.items() if info.get("expires_at", 0) <= now]:
+        _typing_users.pop(uid, None)
 
-    data = load_data()
-    typing_map = data.setdefault("typing", {})
-
-    if is_typing:
-        typing_map[user_id] = {
-            "username": username or USER_DIRECTORY[user_id]["name"],
-            "expires_at": int(time.time() * 1000) + 6000,
+    if bool(body.get("is_typing", False)):
+        data = load_data()
+        _typing_users[user_id] = {
+            "username": user_display_name(data, user_id),
+            "expires_at": now + 6000,
         }
     else:
-        typing_map.pop(user_id, None)
-
-    global _cache_data, _cache_time
-    _cache_data = data
-    _cache_time = time.time()
+        _typing_users.pop(user_id, None)
     return jsonify({"ok": True})
 
 
 @app.route("/api/messages", methods=["GET"])
-def get_messages():
+@login_required
+def get_messages(user_id):
     data = load_data()
     now = int(time.time() * 1000)
-    viewer_id = request.args.get("user_id", "").strip()
 
-    if viewer_id in USER_DIRECTORY:
-        viewer_name = data.get("users", {}).get(viewer_id, {}).get("username") or USER_DIRECTORY[viewer_id]["name"]
-        changed = False
-        for m in data.get("messages", [])[-30:]:
-            if m.get("type") == "system":
-                continue
-            read_by = m.setdefault("read_by", {})
-            if viewer_id not in read_by:
-                read_by[viewer_id] = viewer_name
-                changed = True
-        if changed:
+    viewer_name = user_display_name(data, user_id)
+    changed = False
+    for m in data.get("messages", [])[-30:]:
+        if m.get("type") == "system":
+            continue
+        read_by = m.setdefault("read_by", {})
+        if user_id not in read_by:
+            read_by[user_id] = viewer_name
+            changed = True
+    if changed:
+        with _DATA_LOCK:
             save_data(data)
 
     online_users = [
@@ -307,8 +460,8 @@ def get_messages():
 
     typing_users = [
         {"user_id": uid, "username": info["username"]}
-        for uid, info in data.get("typing", {}).items()
-        if info.get("expires_at", 0) > now
+        for uid, info in _typing_users.items()
+        if info.get("expires_at", 0) > now and uid != user_id
     ]
 
     muted_list = data.get("muted", [])
@@ -317,9 +470,9 @@ def get_messages():
         "online_users": online_users,
         "typing_users": typing_users,
         "pinned_message": data.get("pinned_message"),
-        "is_muted": viewer_id in muted_list,
-        "muted_users": muted_list if viewer_id == "adminSafwat" else [],
-        "emergency_preset": data.get("emergency_presets", {}).get(viewer_id, {
+        "is_muted": user_id in muted_list,
+        "muted_users": muted_list if user_id == ADMIN_ID else [],
+        "emergency_preset": data.get("emergency_presets", {}).get(user_id, {
             "text": "EMERGENCY! Please check the chat right now!",
             "color": "#ef4444",
             "sound": True,
@@ -329,147 +482,160 @@ def get_messages():
 
 
 @app.route("/api/messages", methods=["POST"])
-def send_message():
+@login_required
+def send_message(user_id):
     body = request.get_json(silent=True) or {}
-    user_id = body.get("user_id", "").strip()
-    username = body.get("username", "").strip()
-    text = body.get("text", "").strip()
+    text = str(body.get("text", "")).strip()[:2000]
     msg_type = body.get("type", "text")
-    media_url = body.get("media_url", "")
-    reply_to = body.get("reply_to")
+    if msg_type not in ("text", "image", "video", "audio"):
+        msg_type = "text"
+    media_url = clean_media_url(body.get("media_url", ""))
+    reply_to = clean_reply(body.get("reply_to"))
 
-    if not user_id or (not text and not media_url):
+    if not text and not media_url:
         return jsonify({"error": "Message cannot be empty."}), 400
 
-    data = load_data(force=True)
-    if user_id in data.get("muted", []) and user_id != "adminSafwat":
-        return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
+    with _DATA_LOCK:
+        data = load_data()
+        if user_id in data.get("muted", []) and user_id != ADMIN_ID:
+            return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
 
-    data.setdefault("users", {})[user_id] = {
-        "username": username,
-        "role": USER_DIRECTORY.get(user_id, {}).get("role", "member"),
-        "last_seen": int(time.time() * 1000),
-        "offline": False,
-    }
+        username = user_display_name(data, user_id)
+        data.setdefault("users", {})[user_id] = {
+            "username": username,
+            "role": USER_DIRECTORY[user_id]["role"],
+            "last_seen": int(time.time() * 1000),
+            "offline": False,
+        }
 
-    msg = {
-        "id": str(uuid.uuid4()),
-        "user_id": user_id,
-        "username": username,
-        "text": text,
-        "type": msg_type,
-        "media_url": media_url,
-        "reply_to": reply_to,
-        "reactions": {},
-        "read_by": {user_id: username},
-        "deleted": False,
-        "timestamp": int(time.time() * 1000),
-    }
-    data.setdefault("messages", []).append(msg)
-    if len(data["messages"]) > 150:
-        data["messages"] = data["messages"][-150:]
+        msg = {
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "username": username,
+            "text": text,
+            "type": msg_type,
+            "media_url": media_url,
+            "reply_to": reply_to,
+            "reactions": {},
+            "read_by": {user_id: username},
+            "deleted": False,
+            "timestamp": int(time.time() * 1000),
+        }
+        data.setdefault("messages", []).append(msg)
+        trim_messages(data)
+        save_data(data)
 
-    save_data(data)
     return jsonify({"ok": True, "message": msg})
 
 
 @app.route("/api/emergency/settings", methods=["POST"])
-def save_emergency_settings():
+@login_required
+def save_emergency_settings(user_id):
     body = request.get_json(silent=True) or {}
-    user_id = body.get("user_id", "").strip()
-    if user_id not in USER_DIRECTORY:
-        return jsonify({"error": "Invalid User ID."}), 403
-
-    text = body.get("text", "").strip() or "EMERGENCY! Please check the chat right now!"
-    color = body.get("color", "#ef4444").strip() or "#ef4444"
+    text = str(body.get("text", "")).strip()[:200] or "EMERGENCY! Please check the chat right now!"
+    color = clean_color(body.get("color"), "#ef4444")
     sound = bool(body.get("sound", True))
 
-    data = load_data()
-    data.setdefault("emergency_presets", {})[user_id] = {
-        "text": text[:200],
-        "color": color,
-        "sound": sound,
-    }
-    save_data(data)
+    with _DATA_LOCK:
+        data = load_data()
+        data.setdefault("emergency_presets", {})[user_id] = {
+            "text": text,
+            "color": color,
+            "sound": sound,
+        }
+        save_data(data)
     return jsonify({"ok": True, "preset": data["emergency_presets"][user_id]})
 
 
 @app.route("/api/emergency/send", methods=["POST"])
-def send_emergency_alert():
+@login_required
+def send_emergency_alert(user_id):
     body = request.get_json(silent=True) or {}
-    user_id = body.get("user_id", "").strip()
-    username = body.get("username", "").strip()
-    if user_id not in USER_DIRECTORY:
-        return jsonify({"error": "Invalid User ID."}), 403
 
-    data = load_data(force=True)
-    preset = data.get("emergency_presets", {}).get(user_id, {
-        "text": "EMERGENCY! Please check the chat right now!",
-        "color": "#ef4444",
-        "sound": True,
-    })
+    with _DATA_LOCK:
+        data = load_data()
+        if user_id in data.get("muted", []) and user_id != ADMIN_ID:
+            return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
 
-    msg = {
-        "id": str(uuid.uuid4()),
-        "user_id": user_id,
-        "username": username or USER_DIRECTORY[user_id]["name"],
-        "text": body.get("text", "").strip() or preset["text"],
-        "type": "emergency",
-        "alert_color": body.get("color", "").strip() or preset["color"],
-        "media_url": "",
-        "reply_to": None,
-        "reactions": {},
-        "read_by": {user_id: username or USER_DIRECTORY[user_id]["name"]},
-        "deleted": False,
-        "timestamp": int(time.time() * 1000),
-    }
-    data.setdefault("messages", []).append(msg)
-    if len(data["messages"]) > 150:
-        data["messages"] = data["messages"][-150:]
+        preset = data.get("emergency_presets", {}).get(user_id, {
+            "text": "EMERGENCY! Please check the chat right now!",
+            "color": "#ef4444",
+            "sound": True,
+        })
+        username = user_display_name(data, user_id)
 
-    save_data(data)
+        msg = {
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "username": username,
+            "text": str(body.get("text", "")).strip()[:200] or preset["text"],
+            "type": "emergency",
+            "alert_color": clean_color(body.get("color"), preset["color"]),
+            "media_url": "",
+            "reply_to": None,
+            "reactions": {},
+            "read_by": {user_id: username},
+            "deleted": False,
+            "timestamp": int(time.time() * 1000),
+        }
+        data.setdefault("messages", []).append(msg)
+        trim_messages(data)
+        save_data(data)
+
     return jsonify({"ok": True, "message": msg})
 
 
 @app.route("/api/messages/<msg_id>/react", methods=["POST"])
-def react_message(msg_id):
+@login_required
+def react_message(user_id, msg_id):
     body = request.get_json(silent=True) or {}
-    user_id = body.get("user_id", "")
-    emoji = body.get("emoji", "")
-    if not user_id or not emoji:
-        return jsonify({"error": "Missing fields."}), 400
+    emoji = str(body.get("emoji", "")).strip()[:16]
+    if not emoji:
+        return jsonify({"error": "Missing emoji."}), 400
 
-    data = load_data()
-    for m in data.get("messages", []):
-        if m.get("id") == msg_id:
-            reactions = m.setdefault("reactions", {})
-            if reactions.get(user_id) == emoji:
-                del reactions[user_id]
-            else:
-                reactions[user_id] = emoji
-            break
-    save_data(data)
+    with _DATA_LOCK:
+        data = load_data()
+        for m in data.get("messages", []):
+            if m.get("id") == msg_id:
+                reactions = m.setdefault("reactions", {})
+                if reactions.get(user_id) == emoji:
+                    del reactions[user_id]
+                else:
+                    reactions[user_id] = emoji
+                break
+        save_data(data)
     return jsonify({"ok": True})
 
 
 @app.route("/api/messages/<msg_id>/delete", methods=["POST"])
-def delete_message(msg_id):
-    body = request.get_json(silent=True) or {}
-    user_id = body.get("user_id", "")
-    data = load_data()
-    for m in data.get("messages", []):
-        if m.get("id") == msg_id and (m.get("user_id") == user_id or user_id == "adminSafwat"):
-            m["deleted"] = True
-            m["text"] = "This message was deleted"
-            m["media_url"] = ""
-            m["type"] = "deleted"
-            break
-    save_data(data)
+@login_required
+def delete_message(user_id, msg_id):
+    with _DATA_LOCK:
+        data = load_data()
+        changed = False
+        for m in data.get("messages", []):
+            if m.get("id") == msg_id and (m.get("user_id") == user_id or user_id == ADMIN_ID):
+                m["deleted"] = True
+                m["text"] = "This message was deleted"
+                m["media_url"] = ""
+                m["type"] = "deleted"
+                changed = True
+                break
+        if changed:
+            save_data(data)
     return jsonify({"ok": True})
 
 
+ALLOWED_UPLOAD_TYPES = {
+    "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/heic",
+    "video/mp4", "video/webm", "video/quicktime", "video/ogg",
+    "audio/webm", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/x-m4a",
+}
+
+
 @app.route("/api/upload", methods=["POST"])
-def upload_media():
+@login_required
+def upload_media(_user_id):
     if "file" not in request.files:
         return jsonify({"error": "No file provided."}), 400
 
@@ -477,95 +643,101 @@ def upload_media():
     if not file.filename:
         return jsonify({"error": "Empty filename."}), 400
 
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type not in ALLOWED_UPLOAD_TYPES:
+        return jsonify({"error": "Only image, video, and audio files can be uploaded."}), 400
+
     if not BLOB_TOKEN:
         return jsonify({
             "error": "Blob token required: connect the friends-hub Blob store in Vercel and redeploy."
         }), 400
 
-    safe_name = f"media/{int(time.time())}_{file.filename.replace(' ', '_')}"
+    payload = file.read(MAX_UPLOAD_BYTES + 1)
+    if not payload:
+        return jsonify({"error": "Empty file."}), 400
+    if len(payload) > MAX_UPLOAD_BYTES:
+        return jsonify({"error": "File is too large. Maximum size is 4 MB."}), 413
+
+    base_name = secure_filename(file.filename) or "upload"
+    safe_name = f"media/{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}_{base_name[:80]}"
     headers = {
-        "x-content-type": file.content_type or "application/octet-stream",
+        "x-content-type": content_type,
         "x-add-random-suffix": "true",
     }
     try:
         resp = _session.put(
             f"{BLOB_API_BASE}/{safe_name}",
             headers=headers,
-            data=file.read(),
+            data=payload,
             timeout=25,
         )
         resp.raise_for_status()
-        return jsonify({"ok": True, "url": resp.json().get("url"), "content_type": file.content_type})
+        return jsonify({"ok": True, "url": resp.json().get("url"), "content_type": content_type})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/pin", methods=["POST"])
-def pin_message():
+@admin_required
+def pin_message(_user_id):
     body = request.get_json(silent=True) or {}
-    if body.get("user_id", "").strip() != "adminSafwat":
-        return jsonify({"error": "Only Developer Safwat can pin announcements."}), 403
-
     data = load_data()
-    msg_id = body.get("msg_id")
-    text = body.get("text", "").strip()
-    username = body.get("username", "Safwat").strip()
+    msg_id = str(body.get("msg_id") or "").strip()[:80]
+    text = str(body.get("text", "")).strip()[:200]
+    username = str(body.get("username", "Safwat")).strip()[:60] or "Safwat"
 
     if not text and msg_id:
         for m in data.get("messages", []):
             if m.get("id") == msg_id:
-                text = m.get("text") or "Media announcement"
+                text = (m.get("text") or "Media announcement")[:200]
                 username = m.get("username", "Safwat")
                 break
 
     if not text:
         return jsonify({"error": "Announcement text is required."}), 400
 
-    data["pinned_message"] = {
-        "id": msg_id or str(uuid.uuid4()),
-        "text": text,
-        "username": username,
-        "pinned_at": int(time.time() * 1000),
-    }
-    save_data(data)
+    with _DATA_LOCK:
+        data["pinned_message"] = {
+            "id": msg_id or str(uuid.uuid4()),
+            "text": text,
+            "username": username,
+            "pinned_at": int(time.time() * 1000),
+        }
+        save_data(data)
     return jsonify({"ok": True, "pinned_message": data["pinned_message"]})
 
 
 @app.route("/api/pin/clear", methods=["POST"])
-def unpin_message():
-    body = request.get_json(silent=True) or {}
-    if body.get("user_id", "").strip() != "adminSafwat":
-        return jsonify({"error": "Only Developer Safwat can unpin announcements."}), 403
-
-    data = load_data()
-    data["pinned_message"] = None
-    save_data(data)
+@admin_required
+def unpin_message(_user_id):
+    with _DATA_LOCK:
+        data = load_data()
+        data["pinned_message"] = None
+        save_data(data)
     return jsonify({"ok": True})
 
 
 @app.route("/api/theme", methods=["POST"])
-def update_theme():
+@admin_required
+def update_theme(_user_id):
     body = request.get_json(silent=True) or {}
-    if body.get("user_id", "") != "adminSafwat":
-        return jsonify({"error": "Only Developer Safwat can change the global appearance."}), 403
+    wallpaper = re.sub(r"[^a-z0-9_-]", "", str(body.get("wallpaper", "default")).lower())[:30] or "default"
 
-    data = load_data()
-    data["theme"] = {
-        "accent": body.get("accent", "#00a884"),
-        "bg": body.get("bg", "#0b141a"),
-        "surface": body.get("surface", "#111b21"),
-        "wallpaper": body.get("wallpaper", "default"),
-    }
-    save_data(data)
+    with _DATA_LOCK:
+        data = load_data()
+        data["theme"] = {
+            "accent": clean_color(body.get("accent"), "#00a884"),
+            "bg": clean_color(body.get("bg"), "#0b141a"),
+            "surface": clean_color(body.get("surface"), "#111b21"),
+            "wallpaper": wallpaper,
+        }
+        save_data(data)
     return jsonify({"ok": True, "theme": data["theme"]})
 
 
 @app.route("/api/admin/members", methods=["POST"])
-def admin_members():
-    body = request.get_json(silent=True) or {}
-    if body.get("user_id", "").strip() != "adminSafwat":
-        return jsonify({"error": "Unauthorized."}), 403
-
+@admin_required
+def admin_members(_user_id):
     data = load_data()
     muted_list = data.get("muted", [])
     members = [
@@ -576,102 +748,101 @@ def admin_members():
             "is_muted": uid in muted_list,
         }
         for uid, info in USER_DIRECTORY.items()
-        if uid != "adminSafwat"
+        if uid != ADMIN_ID
     ]
     return jsonify({"ok": True, "members": members})
 
 
 @app.route("/api/admin/reset-password", methods=["POST"])
-def admin_reset_password():
+@admin_required
+def admin_reset_password(_user_id):
     body = request.get_json(silent=True) or {}
-    if body.get("admin_id", "").strip() != "adminSafwat":
-        return jsonify({"error": "Only Developer Safwat can reset passwords."}), 403
-
-    target_id = body.get("target_id", "").strip()
+    target_id = str(body.get("target_id", "")).strip()
     if target_id not in USER_DIRECTORY:
         return jsonify({"error": "Invalid target User ID."}), 404
 
-    data = load_data()
-    data.get("passwords", {}).pop(target_id, None)
-    data.setdefault("messages", []).append({
-        "id": str(uuid.uuid4()),
-        "user_id": "SYSTEM",
-        "username": "Friends Hub",
-        "text": f"Password for {USER_DIRECTORY[target_id]['name']} was reset by Safwat.",
-        "type": "system",
-        "timestamp": int(time.time() * 1000),
-    })
-    save_data(data)
+    with _DATA_LOCK:
+        data = load_data()
+        data.get("passwords", {}).pop(target_id, None)
+        data.setdefault("revoked_before", {})[target_id] = int(time.time() * 1000)
+        data.setdefault("messages", []).append({
+            "id": str(uuid.uuid4()),
+            "user_id": "SYSTEM",
+            "username": "Friends Hub",
+            "text": f"Password for {USER_DIRECTORY[target_id]['name']} was reset by Safwat.",
+            "type": "system",
+            "timestamp": int(time.time() * 1000),
+        })
+        trim_messages(data)
+        save_data(data)
     return jsonify({"ok": True})
 
 
 @app.route("/api/admin/mute", methods=["POST"])
-def admin_mute_user():
+@admin_required
+def admin_mute_user(_user_id):
     body = request.get_json(silent=True) or {}
-    if body.get("admin_id", "").strip() != "adminSafwat":
-        return jsonify({"error": "Only Developer Safwat can mute users."}), 403
-
-    target_id = body.get("target_id", "").strip()
+    target_id = str(body.get("target_id", "")).strip()
     action = body.get("action", "mute")
-    if target_id not in USER_DIRECTORY or target_id == "adminSafwat":
+    if target_id not in USER_DIRECTORY or target_id == ADMIN_ID:
         return jsonify({"error": "Invalid target user."}), 400
 
-    data = load_data()
-    muted = data.setdefault("muted", [])
-    name = USER_DIRECTORY[target_id]["name"]
+    with _DATA_LOCK:
+        data = load_data()
+        muted = data.setdefault("muted", [])
+        name = USER_DIRECTORY[target_id]["name"]
 
-    if action == "mute":
-        if target_id not in muted:
-            muted.append(target_id)
-        note = f"{name} has been muted by Safwat."
-    else:
-        if target_id in muted:
-            muted.remove(target_id)
-        note = f"{name} has been unmuted by Safwat."
+        if action == "mute":
+            if target_id not in muted:
+                muted.append(target_id)
+            note = f"{name} has been muted by Safwat."
+        else:
+            if target_id in muted:
+                muted.remove(target_id)
+            note = f"{name} has been unmuted by Safwat."
 
-    data.setdefault("messages", []).append({
-        "id": str(uuid.uuid4()),
-        "user_id": "SYSTEM",
-        "username": "Friends Hub",
-        "text": note,
-        "type": "system",
-        "timestamp": int(time.time() * 1000),
-    })
-    save_data(data)
+        data.setdefault("messages", []).append({
+            "id": str(uuid.uuid4()),
+            "user_id": "SYSTEM",
+            "username": "Friends Hub",
+            "text": note,
+            "type": "system",
+            "timestamp": int(time.time() * 1000),
+        })
+        trim_messages(data)
+        save_data(data)
     return jsonify({"ok": True})
 
 
 @app.route("/api/admin/clear-chat", methods=["POST"])
-def admin_clear_chat():
-    body = request.get_json(silent=True) or {}
-    if body.get("admin_id", "").strip() != "adminSafwat":
-        return jsonify({"error": "Only Developer Safwat can clear chat history."}), 403
-
-    data = load_data()
-    data["messages"] = [{
-        "id": str(uuid.uuid4()),
-        "user_id": "SYSTEM",
-        "username": "Friends Hub",
-        "text": "Chat history was cleared by Developer Safwat.",
-        "type": "system",
-        "timestamp": int(time.time() * 1000),
-    }]
-    data["pinned_message"] = None
-    save_data(data)
+@admin_required
+def admin_clear_chat(_user_id):
+    with _DATA_LOCK:
+        data = load_data()
+        data["messages"] = [{
+            "id": str(uuid.uuid4()),
+            "user_id": "SYSTEM",
+            "username": "Friends Hub",
+            "text": "Chat history was cleared by Developer Safwat.",
+            "type": "system",
+            "timestamp": int(time.time() * 1000),
+        }]
+        data["pinned_message"] = None
+        save_data(data)
     return jsonify({"ok": True})
 
 
 @app.route("/api/heartbeat", methods=["POST"])
-def heartbeat():
+@login_required
+def heartbeat(user_id):
     body = request.get_json(silent=True) or {}
-    user_id = body.get("user_id", "")
-    username = body.get("username", "")
     offline = bool(body.get("offline", False))
-    if user_id in USER_DIRECTORY:
+
+    with _DATA_LOCK:
         data = load_data()
         existing = data.setdefault("users", {}).get(user_id, {})
         data["users"][user_id] = {
-            "username": username or existing.get("username") or USER_DIRECTORY[user_id]["name"],
+            "username": existing.get("username") or USER_DIRECTORY[user_id]["name"],
             "role": USER_DIRECTORY[user_id]["role"],
             "last_seen": 0 if offline else int(time.time() * 1000),
             "offline": offline,
@@ -681,4 +852,4 @@ def heartbeat():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))

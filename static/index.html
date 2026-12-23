@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Friends Hub</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <script src="https://safwaticons.netlify.app/main.js"></script>
   <style>
     :root {
@@ -594,6 +597,18 @@
       sound: true,
     };
 
+    function authHeaders(extra) {
+      const headers = { ...(extra || {}) };
+      if (currentUser && currentUser.token) headers.Authorization = `Bearer ${currentUser.token}`;
+      return headers;
+    }
+
+    async function apiFetch(url, options = {}) {
+      const res = await fetch(url, { ...options, headers: authHeaders(options.headers) });
+      if (res.status === 401) logout('Your session expired. Please log in again.');
+      return res;
+    }
+
     function updateNotifUI() {
       if (notifEnabled) {
         notifBtn.classList.add('active');
@@ -707,8 +722,17 @@
 
     const saved = localStorage.getItem('friends_hub_user');
     if (saved) {
-      currentUser = JSON.parse(saved);
-      openChat();
+      try {
+        const parsed = JSON.parse(saved);
+        if (parsed && parsed.token) {
+          currentUser = parsed;
+          openChat();
+        } else {
+          localStorage.removeItem('friends_hub_user');
+        }
+      } catch {
+        localStorage.removeItem('friends_hub_user');
+      }
     }
 
     loginBtn.addEventListener('click', async () => {
@@ -746,6 +770,9 @@
     });
 
     function openChat() {
+      clearInterval(pollTimer);
+      clearInterval(heartbeatTimer);
+      loginError.textContent = '';
       loginView.style.display = 'none';
       chatView.style.display = 'grid';
       meBadge.textContent = `${currentUser.username} • ${currentUser.user_id}`;
@@ -767,22 +794,34 @@
     });
 
     window.addEventListener('pagehide', () => {
-      if (!currentUser) return;
-      const payload = JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, offline: true });
+      if (!currentUser || !currentUser.token) return;
+      const payload = JSON.stringify({ token: currentUser.token, offline: true });
       if (navigator.sendBeacon) {
         navigator.sendBeacon('/api/heartbeat', new Blob([payload], { type: 'application/json' }));
       }
     });
 
-    logoutBtn.addEventListener('click', () => {
-      sendHeartbeat(true);
+    function logout(message) {
+      if (currentUser) sendHeartbeat(true);
       clearInterval(pollTimer);
       clearInterval(heartbeatTimer);
+      pollTimer = null;
+      heartbeatTimer = null;
       localStorage.removeItem('friends_hub_user');
       currentUser = null;
+      allMessages = [];
+      lastHash = '';
+      lastSeenMsgId = null;
+      messagesEl.innerHTML = '';
+      passwordInput.value = '';
       chatView.style.display = 'none';
       loginView.style.display = 'block';
-    });
+      themeBtn.style.display = 'none';
+      adminBtn.style.display = 'none';
+      loginError.textContent = message || '';
+    }
+
+    logoutBtn.addEventListener('click', () => logout(''));
 
     function applyTheme(t) {
       if (!t) return;
@@ -794,10 +833,10 @@
     async function sendHeartbeat(offline = false) {
       if (!currentUser) return;
       try {
-        await fetch('/api/heartbeat', {
+        await apiFetch('/api/heartbeat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...currentUser, offline }),
+          body: JSON.stringify({ offline }),
         });
       } catch {}
     }
@@ -821,12 +860,10 @@
       const url = callRoomInput.value.trim();
       if (!url || !currentUser) return;
       const label = activeCallMode === 'voice' ? 'Voice call room' : 'Video call room';
-      await fetch('/api/messages', {
+      await apiFetch('/api/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          user_id: currentUser.user_id,
-          username: currentUser.username,
           text: `${label}: ${url}`,
           type: 'text',
         }),
@@ -840,6 +877,21 @@
       if (!query) return safe;
       const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       return safe.replace(new RegExp(`(${escapedQuery})`, 'gi'), '<mark class="search-hit">$1</mark>');
+    }
+
+    const messageReaders = new Map();
+
+    function safeMediaUrl(raw) {
+      try {
+        const url = new URL(raw, window.location.origin);
+        return url.protocol === 'https:' ? escapeHtml(url.href) : '';
+      } catch {
+        return '';
+      }
+    }
+
+    function safeColor(raw) {
+      return /^#[0-9a-fA-F]{6}$/.test(String(raw)) ? raw : '#ef4444';
     }
 
     function renderMessages(allowAutoScroll = false) {
@@ -863,6 +915,7 @@
       }
 
       const isAdmin = currentUser && currentUser.user_id === 'adminSafwat';
+      messageReaders.clear();
 
       messagesEl.innerHTML = filtered.map(m => {
         if (m.type === 'system') return `<div class="msg system">${highlightText(m.text, q)}</div>`;
@@ -871,12 +924,12 @@
         const canDel = isMine || isAdmin;
         const readers = Object.entries(m.read_by || {});
         const othersReadCount = readers.filter(([uid]) => uid !== m.user_id).length;
-        const readersPayload = encodeURIComponent(JSON.stringify(readers));
+        const msgId = escapeHtml(m.id);
+        messageReaders.set(m.id, readers);
 
         if (m.type === 'emergency' && !m.deleted) {
-          const alertColor = m.alert_color || '#ef4444';
           return `
-            <div class="msg emergency" style="--sos-color:${escapeHtml(alertColor)};">
+            <div class="msg emergency" data-msg-id="${msgId}" style="--sos-color:${safeColor(m.alert_color)};">
               <div class="msg-sender"><span class="material-symbols-outlined" style="font-size:15px;">emergency</span>SOS • ${highlightText(m.username, q)}</div>
               <div class="msg-text">${highlightText(m.text, q)}</div>
               <div class="msg-meta"><span>${time}</span></div>
@@ -889,24 +942,25 @@
           : '';
 
         let mediaHtml = '';
-        if (m.media_url && !m.deleted) {
-          if (m.type === 'video') mediaHtml = `<video class="msg-media" src="${m.media_url}" controls></video>`;
-          else if (m.type === 'image') mediaHtml = `<img class="msg-media" src="${m.media_url}" alt="media" />`;
-          else if (m.type === 'audio') mediaHtml = `<audio class="voice-audio" src="${m.media_url}" controls preload="metadata"></audio>`;
+        const mediaUrl = safeMediaUrl(m.media_url);
+        if (mediaUrl && !m.deleted) {
+          if (m.type === 'video') mediaHtml = `<video class="msg-media" src="${mediaUrl}" controls></video>`;
+          else if (m.type === 'image') mediaHtml = `<img class="msg-media" src="${mediaUrl}" alt="Shared photo" />`;
+          else if (m.type === 'audio') mediaHtml = `<audio class="voice-audio" src="${mediaUrl}" controls preload="metadata"></audio>`;
         }
 
         const rxEntries = Object.values(m.reactions || {});
-        const rxHtml = rxEntries.length ? `<div class="reactions-bar">${rxEntries.map(e => `<span class="reaction-pill">${e}</span>`).join('')}</div>` : '';
+        const rxHtml = rxEntries.length ? `<div class="reactions-bar">${rxEntries.map(e => `<span class="reaction-pill">${escapeHtml(e)}</span>`).join('')}</div>` : '';
 
         return `
-          <div class="msg ${isMine ? 'mine' : ''} ${m.deleted ? 'deleted' : ''}" tabindex="0">
+          <div class="msg ${isMine ? 'mine' : ''} ${m.deleted ? 'deleted' : ''}" tabindex="0" data-msg-id="${msgId}">
             <div class="msg-actions">
-              <button type="button" onclick="reactMsg('${m.id}', '👍')">👍</button>
-              <button type="button" onclick="reactMsg('${m.id}', '❤️')">❤️</button>
-              <button type="button" onclick="reactMsg('${m.id}', '😂')">😂</button>
-              <button type="button" onclick='startReply(${JSON.stringify({id:m.id, username:m.username, text:m.text})})'>↩</button>
-              ${isAdmin && !m.deleted ? `<button type="button" onclick="pinMsg('${m.id}')" title="Pin Announcement">📌</button>` : ''}
-              ${canDel && !m.deleted ? `<button type="button" onclick="deleteMsg('${m.id}')">🗑</button>` : ''}
+              <button type="button" data-action="react" data-emoji="👍" aria-label="React with thumbs up">👍</button>
+              <button type="button" data-action="react" data-emoji="❤️" aria-label="React with heart">❤️</button>
+              <button type="button" data-action="react" data-emoji="😂" aria-label="React with laughing emoji">😂</button>
+              <button type="button" data-action="reply" aria-label="Reply to message">↩</button>
+              ${isAdmin && !m.deleted ? `<button type="button" data-action="pin" aria-label="Pin announcement">📌</button>` : ''}
+              ${canDel && !m.deleted ? `<button type="button" data-action="delete" aria-label="Delete message">🗑</button>` : ''}
             </div>
             <div class="msg-sender">${highlightText(m.username, q)}</div>
             ${quoteHtml}
@@ -915,7 +969,7 @@
             ${rxHtml}
             <div class="msg-meta">
               <span>${time}</span>
-              ${isMine ? `<button type="button" class="tick-btn ${othersReadCount > 0 ? 'seen' : ''}" onclick="showReceipts('${readersPayload}')">${othersReadCount > 0 ? '✓✓' : '✓'}</button>` : ''}
+              ${isMine ? `<button type="button" class="tick-btn ${othersReadCount > 0 ? 'seen' : ''}" data-action="receipts" aria-label="View read receipts">${othersReadCount > 0 ? '✓✓' : '✓'}</button>` : ''}
             </div>
           </div>
         `;
@@ -926,8 +980,7 @@
 
     async function fetchMessages() {
       try {
-        const uidParam = currentUser ? `?user_id=${encodeURIComponent(currentUser.user_id)}` : '';
-        const res = await fetch(`/api/messages${uidParam}`);
+        const res = await apiFetch('/api/messages');
         if (!res.ok) return;
         const data = await res.json();
         applyTheme(data.theme);
@@ -1000,10 +1053,10 @@
     document.getElementById('close-emergency').addEventListener('click', () => { emergencyModal.style.display = 'none'; });
 
     document.getElementById('save-sos-preset').addEventListener('click', async () => {
-      const res = await fetch('/api/emergency/settings', {
+      const res = await apiFetch('/api/emergency/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: currentUser.user_id, text: sosTextInput.value.trim(), color: sosColorInput.value, sound: sosSoundInput.checked }),
+        body: JSON.stringify({ text: sosTextInput.value.trim(), color: sosColorInput.value, sound: sosSoundInput.checked }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -1013,28 +1066,72 @@
     });
 
     document.getElementById('send-sos-now').addEventListener('click', async () => {
-      const res = await fetch('/api/emergency/send', {
+      const res = await apiFetch('/api/emergency/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, text: sosTextInput.value.trim(), color: sosColorInput.value }),
+        body: JSON.stringify({ text: sosTextInput.value.trim(), color: sosColorInput.value }),
       });
-      if (res.ok) { emergencyModal.style.display = 'none'; fetchMessages(); }
+      if (res.ok) { emergencyModal.style.display = 'none'; fetchMessages(); return; }
+      const err = await res.json().catch(() => ({}));
+      if (err.error) alert(err.error);
     });
 
-    window.startReply = (obj) => { replyTo = obj; replyText.textContent = `Replying to ${obj.username}: ${obj.text || 'Media'}`; replyPreview.style.display = 'flex'; msgInput.focus(); };
-    cancelReply.addEventListener('click', () => { replyTo = null; replyPreview.style.display = 'none'; });
-    window.reactMsg = async (id, emoji) => { await fetch(`/api/messages/${id}/react`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id, emoji }) }); fetchMessages(); };
-    window.deleteMsg = async (id) => { await fetch(`/api/messages/${id}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id }) }); fetchMessages(); };
-    window.pinMsg = async (msgId) => { const res = await fetch('/api/pin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id, msg_id: msgId }) }); if (res.ok) fetchMessages(); };
-    document.getElementById('unpin-btn').addEventListener('click', async () => { const res = await fetch('/api/pin/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id }) }); if (res.ok) fetchMessages(); });
+    function startReply(obj) {
+      replyTo = obj;
+      replyText.textContent = `Replying to ${obj.username}: ${obj.text || 'Media'}`;
+      replyPreview.style.display = 'flex';
+      msgInput.focus();
+    }
 
-    window.showReceipts = (encoded) => {
-      const readers = JSON.parse(decodeURIComponent(encoded));
+    async function reactMsg(id, emoji) {
+      await apiFetch(`/api/messages/${encodeURIComponent(id)}/react`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ emoji }),
+      });
+      fetchMessages();
+    }
+
+    async function deleteMsg(id) {
+      await apiFetch(`/api/messages/${encodeURIComponent(id)}/delete`, { method: 'POST' });
+      fetchMessages();
+    }
+
+    async function pinMsg(msgId) {
+      const res = await apiFetch('/api/pin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ msg_id: msgId }),
+      });
+      if (res.ok) fetchMessages();
+    }
+
+    cancelReply.addEventListener('click', () => { replyTo = null; replyPreview.style.display = 'none'; });
+    document.getElementById('unpin-btn').addEventListener('click', async () => {
+      const res = await apiFetch('/api/pin/clear', { method: 'POST' });
+      if (res.ok) fetchMessages();
+    });
+
+    messagesEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      const container = btn.closest('[data-msg-id]');
+      const msg = container && allMessages.find(m => m.id === container.dataset.msgId);
+      if (!msg) return;
+      const action = btn.dataset.action;
+      if (action === 'react') reactMsg(msg.id, btn.dataset.emoji);
+      else if (action === 'reply') startReply({ id: msg.id, username: msg.username, text: msg.text });
+      else if (action === 'pin') pinMsg(msg.id);
+      else if (action === 'delete') deleteMsg(msg.id);
+      else if (action === 'receipts') showReceipts(messageReaders.get(msg.id) || []);
+    });
+
+    function showReceipts(readers) {
       receiptsList.innerHTML = readers.length
         ? readers.map(([uid, name]) => `<div class="receipt-item"><span class="material-symbols-outlined" style="font-size:16px;color:#53bdeb;">done_all</span><span>${escapeHtml(name)}</span><span style="margin-left:auto;font-size:11px;color:var(--muted);">${escapeHtml(uid)}</span></div>`).join('')
         : `<div style="color:var(--muted);font-size:13px;">No one has read this yet.</div>`;
       receiptsModal.style.display = 'flex';
-    };
+    }
     document.getElementById('close-receipts').addEventListener('click', () => { receiptsModal.style.display = 'none'; });
 
     let typingTimeout = null;
@@ -1043,7 +1140,7 @@
       if (!currentUser || isCurrentlyTyping === status) return;
       isCurrentlyTyping = status;
       try {
-        await fetch('/api/typing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, is_typing: status }) });
+        await apiFetch('/api/typing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ is_typing: status }) });
       } catch {}
     }
 
@@ -1073,10 +1170,10 @@
       });
       renderMessages(true);
 
-      const res = await fetch('/api/messages', {
+      const res = await apiFetch('/api/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, text, type: 'text', reply_to: savedReply }),
+        body: JSON.stringify({ text, type: 'text', reply_to: savedReply }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -1093,14 +1190,14 @@
       fd.append('file', file);
       attachBtn.disabled = true;
       try {
-        const res = await fetch('/api/upload', { method: 'POST', body: fd });
-        const data = await res.json();
+        const res = await apiFetch('/api/upload', { method: 'POST', body: fd });
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) { alert(data.error || 'Upload failed.'); return; }
         const mType = file.type.startsWith('video') ? 'video' : 'image';
-        await fetch('/api/messages', {
+        await apiFetch('/api/messages', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, text: msgInput.value.trim(), type: mType, media_url: data.url, reply_to: replyTo }),
+          body: JSON.stringify({ text: msgInput.value.trim(), type: mType, media_url: data.url, reply_to: replyTo }),
         });
         msgInput.value = '';
         replyTo = null;
@@ -1151,13 +1248,13 @@
           fd.append('file', new Blob(audioChunks, { type: mimeType }), `voice_${Date.now()}.${ext}`);
           micBtn.disabled = true;
           try {
-            const res = await fetch('/api/upload', { method: 'POST', body: fd });
-            const data = await res.json();
+            const res = await apiFetch('/api/upload', { method: 'POST', body: fd });
+            const data = await res.json().catch(() => ({}));
             if (!res.ok) { alert(data.error || 'Voice note upload failed.'); return; }
-            await fetch('/api/messages', {
+            await apiFetch('/api/messages', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ user_id: currentUser.user_id, username: currentUser.username, text: `Voice message (${duration})`, type: 'audio', media_url: data.url, reply_to: replyTo }),
+              body: JSON.stringify({ text: `Voice message (${duration})`, type: 'audio', media_url: data.url, reply_to: replyTo }),
             });
             replyTo = null;
             replyPreview.style.display = 'none';
@@ -1207,13 +1304,13 @@
     themeBtn.addEventListener('click', () => themeModal.style.display = 'flex');
     document.getElementById('close-theme').addEventListener('click', () => themeModal.style.display = 'none');
     document.getElementById('save-theme').addEventListener('click', async () => {
-      const payload = { user_id: currentUser.user_id, accent: document.getElementById('pick-accent').value, bg: document.getElementById('pick-bg').value, surface: document.getElementById('pick-surface').value };
-      const res = await fetch('/api/theme', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const payload = { accent: document.getElementById('pick-accent').value, bg: document.getElementById('pick-bg').value, surface: document.getElementById('pick-surface').value };
+      const res = await apiFetch('/api/theme', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       if (res.ok) { applyTheme(payload); themeModal.style.display = 'none'; }
     });
 
     async function loadAdminMembers() {
-      const res = await fetch('/api/admin/members', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: currentUser.user_id }) });
+      const res = await apiFetch('/api/admin/members', { method: 'POST' });
       if (!res.ok) return;
       const data = await res.json();
       adminMembersList.innerHTML = data.members.map(m => `
@@ -1223,36 +1320,53 @@
             ${m.is_muted ? `<span class="muted-badge">Muted</span>` : ''}
           </div>
           <div class="admin-member-actions">
-            <button class="btn-sm" onclick="adminResetPw('${m.user_id}', '${escapeHtml(m.name)}')">${m.has_password ? 'Reset Password' : 'No Password Set'}</button>
+            <button type="button" class="btn-sm" data-admin-action="reset-password" data-user-id="${escapeHtml(m.user_id)}" data-user-name="${escapeHtml(m.name)}" ${m.has_password ? '' : 'disabled'}>${m.has_password ? 'Reset Password' : 'No Password Set'}</button>
             ${m.is_muted
-              ? `<button class="btn-sm" style="border-color:var(--accent);color:var(--accent);" onclick="adminMute('${m.user_id}', 'unmute')">Unmute</button>`
-              : `<button class="btn-sm btn-danger" onclick="adminMute('${m.user_id}', 'mute')">Mute</button>`}
+              ? `<button type="button" class="btn-sm" style="border-color:var(--accent);color:var(--accent);" data-admin-action="unmute" data-user-id="${escapeHtml(m.user_id)}">Unmute</button>`
+              : `<button type="button" class="btn-sm btn-danger" data-admin-action="mute" data-user-id="${escapeHtml(m.user_id)}">Mute</button>`}
           </div>
         </div>
       `).join('');
     }
 
-    window.adminResetPw = async (targetId, name) => {
-      if (!confirm(`Reset password for ${name}?`)) return;
-      const res = await fetch('/api/admin/reset-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ admin_id: currentUser.user_id, target_id: targetId }) });
-      if (res.ok) { loadAdminMembers(); fetchMessages(); }
-    };
-
-    window.adminMute = async (targetId, action) => {
-      const res = await fetch('/api/admin/mute', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ admin_id: currentUser.user_id, target_id: targetId, action }) });
-      if (res.ok) { loadAdminMembers(); fetchMessages(); }
-    };
+    adminMembersList.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-admin-action]');
+      if (!btn || btn.disabled) return;
+      const targetId = btn.dataset.userId;
+      const action = btn.dataset.adminAction;
+      if (action === 'reset-password') {
+        if (!confirm(`Reset password for ${btn.dataset.userName}?`)) return;
+        const res = await apiFetch('/api/admin/reset-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target_id: targetId }),
+        });
+        if (res.ok) { loadAdminMembers(); fetchMessages(); }
+      } else {
+        const res = await apiFetch('/api/admin/mute', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target_id: targetId, action }),
+        });
+        if (res.ok) { loadAdminMembers(); fetchMessages(); }
+      }
+    });
 
     adminBtn.addEventListener('click', () => { adminModal.style.display = 'flex'; loadAdminMembers(); });
     document.getElementById('close-admin').addEventListener('click', () => { adminModal.style.display = 'none'; });
     document.getElementById('clear-chat-btn').addEventListener('click', async () => {
       if (!confirm('Clear ALL messages and pinned announcements for everyone?')) return;
-      const res = await fetch('/api/admin/clear-chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ admin_id: currentUser.user_id }) });
+      const res = await apiFetch('/api/admin/clear-chat', { method: 'POST' });
       if (res.ok) { adminModal.style.display = 'none'; lastHash = ''; fetchMessages(); }
     });
 
     function escapeHtml(str) {
-      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
   </script>
 </body>
