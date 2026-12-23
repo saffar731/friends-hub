@@ -10,6 +10,7 @@ import time
 import uuid
 from functools import wraps
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 from flask import Flask, g, jsonify, request, send_file
@@ -27,8 +28,16 @@ TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 
 BLOB_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
-BLOB_API_BASE = "https://blob.vercel-storage.com"
-DATA_BLOB_NAME = "friends_hub_data.json"
+BLOB_API_BASE = "https://vercel.com/api/blob"
+BLOB_API_VERSION = "13"
+BLOB_ACCESS = "public"
+DATA_BLOB_PREFIX = "friends_hub_data"
+
+BLOB_STORE_ID = os.environ.get("BLOB_STORE_ID", "").strip()
+if BLOB_STORE_ID.startswith("store_"):
+    BLOB_STORE_ID = BLOB_STORE_ID[len("store_"):]
+if not BLOB_STORE_ID and BLOB_TOKEN.count("_") >= 3:
+    BLOB_STORE_ID = BLOB_TOKEN.split("_")[3]
 
 # Signing key for session tokens. SESSION_SECRET is optional; otherwise the Blob
 # token is reused so tokens stay valid across serverless instances. Without either,
@@ -75,7 +84,11 @@ USER_DIRECTORY = {
 
 _session = requests.Session()
 if BLOB_TOKEN:
-    _session.headers.update({"Authorization": f"Bearer {BLOB_TOKEN}"})
+    _session.headers.update({
+        "Authorization": f"Bearer {BLOB_TOKEN}",
+        "x-api-version": BLOB_API_VERSION,
+        "x-vercel-blob-store-id": BLOB_STORE_ID,
+    })
 
 _DATA_LOCK = threading.RLock()
 _typing_users = {}
@@ -97,7 +110,6 @@ _local_store = {
 }
 
 _cache_data = None
-_cached_blob_url = None
 
 
 def hash_pw_legacy(pw: str) -> str:
@@ -117,33 +129,43 @@ def verify_password(stored: str, pw: str) -> bool:
     return hmac.compare_digest(stored, hash_pw_legacy(pw))
 
 
+def _data_blob_urls():
+    list_resp = _session.get(
+        f"{BLOB_API_BASE}?prefix={DATA_BLOB_PREFIX}&limit=20",
+        timeout=4,
+    )
+    list_resp.raise_for_status()
+    blobs = list_resp.json().get("blobs", [])
+    blobs.sort(key=lambda b: b.get("uploadedAt", ""), reverse=True)
+    return [b["url"] for b in blobs if b.get("url")]
+
+
 def _load_data_fresh():
-    global _cache_data, _local_store, _cached_blob_url
+    global _cache_data, _local_store
 
     if not BLOB_TOKEN:
         return _local_store
 
     try:
-        if not _cached_blob_url:
-            list_resp = _session.get(
-                f"{BLOB_API_BASE}?prefix={DATA_BLOB_NAME}&limit=5",
-                timeout=4,
-            )
-            list_resp.raise_for_status()
-            blobs = list_resp.json().get("blobs", [])
-            if not blobs:
-                return _local_store
-            blobs.sort(key=lambda b: b.get("uploadedAt", ""), reverse=True)
-            _cached_blob_url = blobs[0]["url"]
-
-        data_resp = _session.get(f"{_cached_blob_url}?t={int(time.time() * 1000)}", timeout=4)
-        if data_resp.status_code == 404:
-            _cached_blob_url = None
-            return _local_store
-        data_resp.raise_for_status()
-        payload = data_resp.json()
-        _cache_data = payload
-        return payload
+        # Each save writes a new pathname (versioned blob) because the Blob CDN can
+        # serve an overwritten pathname stale for a while. The newest blob is unique
+        # and therefore never cached from an earlier version.
+        urls = _data_blob_urls()
+        for index, url in enumerate(urls):
+            try:
+                data_resp = requests.get(url, timeout=4)
+                if data_resp.status_code != 200:
+                    continue
+                payload = data_resp.json()
+                _cache_data = payload
+                try:
+                    g.blob_urls_to_clean = urls[index + 1:]
+                except RuntimeError:
+                    pass
+                return payload
+            except Exception as e:
+                print(f"Blob read error: {e}")
+        return _cache_data if _cache_data is not None else _local_store
     except Exception as e:
         print(f"Blob load error: {e}")
         return _cache_data if _cache_data is not None else _local_store
@@ -166,7 +188,7 @@ def load_data():
 
 
 def save_data(data):
-    global _local_store, _cache_data, _cached_blob_url
+    global _local_store, _cache_data
     _local_store = data
     _cache_data = data
     try:
@@ -177,26 +199,38 @@ def save_data(data):
     if not BLOB_TOKEN:
         return True
 
+    pathname = f"{DATA_BLOB_PREFIX}/{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.json"
     headers = {
         "x-content-type": "application/json",
-        "x-add-random-suffix": "false",
-        "x-allow-overwrite": "true",
+        "x-vercel-blob-access": BLOB_ACCESS,
+        "x-add-random-suffix": "0",
+        "x-allow-overwrite": "0",
+        "x-cache-control-max-age": "60",
     }
     try:
         resp = _session.put(
-            f"{BLOB_API_BASE}/{DATA_BLOB_NAME}",
+            f"{BLOB_API_BASE}/?pathname={quote(pathname, safe='')}",
             headers=headers,
             data=json.dumps(data),
             timeout=6,
         )
         resp.raise_for_status()
-        new_url = resp.json().get("url")
-        if new_url:
-            _cached_blob_url = new_url
-        return True
     except Exception as e:
         print(f"Blob save error: {e}")
         return False
+
+    try:
+        old_urls = g.get("blob_urls_to_clean") or []
+        if old_urls:
+            _session.post(
+                f"{BLOB_API_BASE}/delete",
+                headers={"content-type": "application/json"},
+                json={"urls": old_urls},
+                timeout=6,
+            )
+    except Exception as e:
+        print(f"Blob cleanup error: {e}")
+    return True
 
 
 def _b64e(raw: bytes) -> str:
@@ -662,11 +696,13 @@ def upload_media(_user_id):
     safe_name = f"media/{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}_{base_name[:80]}"
     headers = {
         "x-content-type": content_type,
-        "x-add-random-suffix": "true",
+        "x-vercel-blob-access": BLOB_ACCESS,
+        "x-add-random-suffix": "1",
+        "x-allow-overwrite": "0",
     }
     try:
         resp = _session.put(
-            f"{BLOB_API_BASE}/{safe_name}",
+            f"{BLOB_API_BASE}/?pathname={quote(safe_name, safe='')}",
             headers=headers,
             data=payload,
             timeout=25,
