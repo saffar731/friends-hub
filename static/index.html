@@ -304,10 +304,16 @@
       position: relative; width: 38px; height: 38px; border-radius: 50%;
       background: var(--surface-2); color: var(--accent); font-size: 13px; font-weight: 600;
       display: grid; place-items: center; flex-shrink: 0; text-transform: uppercase;
+      isolation: isolate;
     }
+    .avatar-img {
+      position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 50%;
+      object-fit: cover; background: var(--surface-2); z-index: 1;
+    }
+    .avatar-initials { position: relative; z-index: 0; line-height: 1; }
     .avatar.online::after {
       content: ''; position: absolute; right: -1px; bottom: -1px; width: 10px; height: 10px;
-      border-radius: 50%; background: #22c55e; border: 2px solid var(--surface);
+      border-radius: 50%; background: #22c55e; border: 2px solid var(--surface); z-index: 2;
     }
     .avatar.ring-new { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--accent); }
     .avatar.ring-viewed { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--border); }
@@ -595,6 +601,24 @@
     .profile-head .avatar { width: 74px; height: 74px; font-size: 26px; }
     .profile-head h3 { font-size: 18px; }
     .profile-head .profile-sub { font-size: 12px; color: var(--muted); }
+    .profile-avatar-btn {
+      position: relative; display: inline-grid; padding: 0; border: none; border-radius: 50%;
+      background: transparent; cursor: pointer; line-height: 0;
+    }
+    .profile-avatar-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+    .profile-avatar-btn:disabled { cursor: default; opacity: 0.7; }
+    .profile-avatar-edit {
+      position: absolute; right: -2px; bottom: -2px; width: 26px; height: 26px; border-radius: 50%;
+      display: grid; place-items: center; background: var(--surface-2); color: var(--text);
+      border: 2px solid var(--surface); transition: background 0.15s, color 0.15s; z-index: 3;
+    }
+    .profile-avatar-edit .material-symbols-outlined { font-size: 15px; }
+    .profile-avatar-btn:hover .profile-avatar-edit { background: var(--accent); color: #fff; }
+    .profile-actions { display: flex; gap: 8px; margin-bottom: 10px; }
+    .profile-actions .btn { flex: 1; padding: 9px 12px; font-size: 12.5px; }
+    .profile-actions .btn:disabled { opacity: 0.55; cursor: default; }
+    .profile-remove-btn { color: var(--muted); }
+    .profile-hint { font-size: 11.5px; color: var(--muted); text-align: center; line-height: 1.5; margin-bottom: 12px; }
     .profile-rows { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
     .profile-row { display: flex; align-items: center; gap: 10px; background: var(--surface-2); border-radius: 10px; padding: 9px 12px; font-size: 12.5px; }
     .profile-row .material-symbols-outlined { font-size: 18px; color: var(--muted); }
@@ -685,7 +709,7 @@
       <div class="sidebar-scroll">
         <div class="section-label">Status</div>
         <button type="button" class="status-row" id="my-status-row">
-          <span class="avatar" id="my-status-avatar"><span id="my-avatar-initials"></span></span>
+          <span class="avatar" id="my-status-avatar"></span>
           <span class="status-info">
             <strong>My status</strong>
             <span id="my-status-sub">Tap to add status update</span>
@@ -1078,7 +1102,6 @@
     const myStatusRow = document.getElementById('my-status-row');
     const myStatusSub = document.getElementById('my-status-sub');
     const myStatusAvatar = document.getElementById('my-status-avatar');
-    const myAvatarInitials = document.getElementById('my-avatar-initials');
     const myStatusAdd = document.getElementById('my-status-add');
     const statusListEl = document.getElementById('status-list');
     const disappearingChip = document.getElementById('disappearing-chip');
@@ -1166,6 +1189,7 @@
     let statusPhotoUrl = null;
     let selectedStatusBg = '#00a884';
     let pollDraftOptions = ['', ''];
+    let profilePhotoBusy = false;
 
     function authHeaders(extra) {
       const headers = { ...(extra || {}) };
@@ -1895,9 +1919,21 @@
         currentDisappearing = Number(data.disappearing_seconds || 0);
         updateDisappearingChip(currentDisappearing);
         membersCache = data.members || [];
+        if (currentUser) {
+          const meMember = membersCache.find(m => m.user_id === currentUser.user_id);
+          if (meMember && (currentUser.avatar_url || '') !== (meMember.avatar_url || '')) {
+            currentUser.avatar_url = meMember.avatar_url || '';
+            localStorage.setItem('friends_hub_user', JSON.stringify(currentUser));
+            renderMyAvatar();
+          }
+        }
         renderSidebar();
         statusesCache = data.statuses || [];
         renderStatusSection();
+        if (profileModal.style.display === 'flex' && profileBody.dataset.userId && !profilePhotoBusy) {
+          const viewed = membersCache.find(m => m.user_id === profileBody.dataset.userId);
+          if (viewed && (viewed.avatar_url || '') !== (profileBody.dataset.avatar || '')) openProfile(viewed.user_id);
+        }
 
         const othersTyping = (data.typing_users || []).filter(u => !currentUser || u.user_id !== currentUser.user_id);
         typingIndicator.innerHTML = othersTyping.length
@@ -2667,8 +2703,20 @@
       return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
     }
 
+    function avatarContent(name, avatarUrl) {
+      const safeUrl = avatarUrl ? safeMediaUrl(avatarUrl) : '';
+      const initialsHtml = `<span class="avatar-initials" aria-hidden="true">${escapeHtml(initials(name))}</span>`;
+      return safeUrl
+        ? `${initialsHtml}<img class="avatar-img" src="${safeUrl}" alt="" decoding="async" />`
+        : initialsHtml;
+    }
+
     function renderMyAvatar() {
-      if (myAvatarInitials) myAvatarInitials.textContent = currentUser ? initials(currentUser.username) : '?';
+      if (!myStatusAvatar) return;
+      myStatusAvatar.innerHTML = avatarContent(
+        currentUser ? currentUser.username : '?',
+        currentUser ? currentUser.avatar_url : ''
+      );
     }
 
     function lastSeenLabel(member) {
@@ -2685,12 +2733,13 @@
       const hash = JSON.stringify(membersCache.map(m => [
         m.user_id, m.username, m.online,
         m.online ? 1 : Math.floor((m.last_seen || 0) / 30000),
+        m.avatar_url || '',
       ]));
       if (hash === lastMembersHash) return;
       lastMembersHash = hash;
       usersList.innerHTML = membersCache.map(m => `
         <button type="button" class="member-item" data-user-id="${escapeHtml(m.user_id)}" title="View profile">
-          <span class="avatar ${m.online ? 'online' : ''}">${escapeHtml(initials(m.username))}</span>
+          <span class="avatar ${m.online ? 'online' : ''}">${avatarContent(m.username, m.avatar_url)}</span>
           <span class="member-main">
             <span class="member-name">${escapeHtml(m.username)}${m.user_id === me ? ' (You)' : ''}${m.role === 'developer' ? '<span class="role-badge">DEV</span>' : ''}</span>
             <span class="member-sub ${m.online ? 'is-online' : ''}">${escapeHtml(m.online ? 'online' : lastSeenLabel(m))}</span>
@@ -2709,13 +2758,32 @@
       const m = membersCache.find(x => x.user_id === userId);
       if (!m) return;
       const me = currentUser ? currentUser.user_id : '';
+      const isSelf = m.user_id === me;
+      const hasPhoto = Boolean(m.avatar_url);
+      const avatarInner = avatarContent(m.username, m.avatar_url);
+      const avatarBlock = isSelf
+        ? `<button type="button" class="profile-avatar-btn" id="avatar-upload-btn" aria-label="${hasPhoto ? 'Change profile photo' : 'Upload profile photo'}" title="${hasPhoto ? 'Change profile photo' : 'Upload profile photo'}">
+            <span class="avatar">${avatarInner}</span>
+            <span class="profile-avatar-edit" aria-hidden="true"><span class="material-symbols-outlined">photo_camera</span></span>
+          </button>`
+        : `<span class="avatar ${m.online ? 'online' : ''}">${avatarInner}</span>`;
+      const photoControls = isSelf ? `
+        <div class="profile-actions">
+          <button type="button" class="btn btn-ghost" id="avatar-upload-btn-text">${hasPhoto ? 'Change photo' : 'Upload photo'}</button>
+          ${hasPhoto ? '<button type="button" class="btn btn-ghost profile-remove-btn" id="avatar-remove-btn">Remove photo</button>' : ''}
+        </div>
+        <p class="profile-hint" id="profile-photo-hint">JPG, PNG, WebP, GIF or AVIF &middot; up to 4 MB</p>
+        <input type="file" id="avatar-file-input" accept="image/jpeg,image/png,image/webp,image/gif,image/avif" hidden />` : '';
       const sentCount = allMessages.filter(x => x.user_id === m.user_id && x.type !== 'system').length;
+      profileBody.dataset.userId = m.user_id;
+      profileBody.dataset.avatar = m.avatar_url || '';
       profileBody.innerHTML = `
         <div class="profile-head">
-          <span class="avatar ${m.online ? 'online' : ''}">${escapeHtml(initials(m.username))}</span>
-          <h3>${escapeHtml(m.username)}${m.user_id === me ? ' (You)' : ''}</h3>
+          ${avatarBlock}
+          <h3>${escapeHtml(m.username)}${isSelf ? ' (You)' : ''}</h3>
           <span class="profile-sub">${escapeHtml(lastSeenLabel(m))}</span>
         </div>
+        ${photoControls}
         <div class="profile-rows">
           <div class="profile-row"><span class="material-symbols-outlined">badge</span><div><span class="profile-row-label">User ID</span><strong>${escapeHtml(m.user_id)}</strong></div></div>
           <div class="profile-row"><span class="material-symbols-outlined">verified_user</span><div><span class="profile-row-label">Role</span><strong>${escapeHtml(m.role === 'developer' ? 'Developer (Admin)' : 'Member')}</strong></div></div>
@@ -2725,15 +2793,187 @@
       profileModal.style.display = 'flex';
     }
 
+    const PROFILE_PHOTO_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
+    const PROFILE_PHOTO_MAX_BYTES = 4 * 1024 * 1024;
+    const PROFILE_PHOTO_MAX_INPUT_BYTES = 25 * 1024 * 1024;
+    const PROFILE_PHOTO_SIZE = 512;
+
+    function decodeProfileImage(file) {
+      if (typeof createImageBitmap === 'function') {
+        return createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => decodeWithImageElement(file));
+      }
+      return decodeWithImageElement(file);
+    }
+
+    function decodeWithImageElement(file) {
+      return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Image could not be decoded')); };
+        img.src = url;
+      });
+    }
+
+    async function prepareProfilePhoto(file) {
+      const source = await decodeProfileImage(file);
+      const width = source.width || source.naturalWidth;
+      const height = source.height || source.naturalHeight;
+      if (!width || !height) throw new Error('Image has no dimensions');
+      const side = Math.min(width, height);
+      const sx = (width - side) / 2;
+      const sy = (height - side) / 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = PROFILE_PHOTO_SIZE;
+      canvas.height = PROFILE_PHOTO_SIZE;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas is not available');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(source, sx, sy, side, side, 0, 0, PROFILE_PHOTO_SIZE, PROFILE_PHOTO_SIZE);
+      if (typeof source.close === 'function') source.close();
+
+      let blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.86));
+      if (!blob) {
+        const jpegCanvas = document.createElement('canvas');
+        jpegCanvas.width = PROFILE_PHOTO_SIZE;
+        jpegCanvas.height = PROFILE_PHOTO_SIZE;
+        const jpegCtx = jpegCanvas.getContext('2d');
+        if (!jpegCtx) throw new Error('Canvas is not available');
+        jpegCtx.fillStyle = '#ffffff';
+        jpegCtx.fillRect(0, 0, PROFILE_PHOTO_SIZE, PROFILE_PHOTO_SIZE);
+        jpegCtx.drawImage(canvas, 0, 0);
+        blob = await new Promise(resolve => jpegCanvas.toBlob(resolve, 'image/jpeg', 0.9));
+      }
+      if (!blob) throw new Error('Image could not be encoded');
+      return blob;
+    }
+
+    function setProfilePhotoBusy(busy, busyLabel) {
+      profilePhotoBusy = busy;
+      ['avatar-upload-btn', 'avatar-upload-btn-text', 'avatar-remove-btn'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = busy;
+      });
+      const uploadLabel = document.getElementById('avatar-upload-btn-text');
+      if (uploadLabel) uploadLabel.textContent = busy ? busyLabel : (currentUser && currentUser.avatar_url ? 'Change photo' : 'Upload photo');
+      const hint = document.getElementById('profile-photo-hint');
+      if (hint) hint.textContent = busy ? 'Please wait\u2026' : 'JPG, PNG, WebP, GIF or AVIF \u00b7 up to 4 MB';
+    }
+
+    function applyOwnAvatar(avatarUrl) {
+      if (!currentUser) return;
+      const cleanUrl = avatarUrl || '';
+      currentUser.avatar_url = cleanUrl;
+      localStorage.setItem('friends_hub_user', JSON.stringify(currentUser));
+      membersCache.forEach(m => { if (m.user_id === currentUser.user_id) m.avatar_url = cleanUrl; });
+      statusesCache.forEach(s => { if (s.user_id === currentUser.user_id) s.avatar_url = cleanUrl; });
+      lastMembersHash = '';
+      lastStatusHash = '';
+      renderMyAvatar();
+      renderSidebar();
+      renderStatusSection();
+      if (profileModal.style.display === 'flex') openProfile(currentUser.user_id);
+    }
+
+    async function uploadProfilePhoto(file) {
+      if (!currentUser || profilePhotoBusy) return;
+      const type = String(file.type || '').toLowerCase();
+      if (!PROFILE_PHOTO_TYPES.includes(type)) {
+        showToast('Choose a JPG, PNG, WebP, GIF or AVIF image.');
+        return;
+      }
+      if (file.size > PROFILE_PHOTO_MAX_INPUT_BYTES) {
+        showToast('That photo is too large. Choose one under 25 MB.');
+        return;
+      }
+      setProfilePhotoBusy(true, 'Uploading\u2026');
+      try {
+        let uploadFile = file;
+        try {
+          uploadFile = await prepareProfilePhoto(file);
+        } catch {}
+        if (uploadFile.size > PROFILE_PHOTO_MAX_BYTES) {
+          showToast('Photo is too large. Maximum size is 4 MB.');
+          return;
+        }
+        const fd = new FormData();
+        const ext = uploadFile.type === 'image/webp' ? 'webp' : 'jpg';
+        fd.append('file', uploadFile, `avatar.${ext}`);
+        const res = await apiFetch('/api/profile/photo', { method: 'POST', body: fd });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not upload your photo.');
+          return;
+        }
+        applyOwnAvatar(data.avatar_url || '');
+        showToast('Profile photo updated');
+      } catch {
+        showToast('Could not upload your photo. Check your connection and try again.');
+      } finally {
+        setProfilePhotoBusy(false, 'Uploading\u2026');
+        const input = document.getElementById('avatar-file-input');
+        if (input) input.value = '';
+      }
+    }
+
+    async function removeProfilePhoto() {
+      if (!currentUser || profilePhotoBusy) return;
+      setProfilePhotoBusy(true, 'Removing\u2026');
+      try {
+        const res = await apiFetch('/api/profile/photo', { method: 'DELETE' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not remove your photo.');
+          return;
+        }
+        applyOwnAvatar('');
+        showToast('Profile photo removed');
+      } catch {
+        showToast('Could not remove your photo. Check your connection and try again.');
+      } finally {
+        setProfilePhotoBusy(false, 'Removing\u2026');
+      }
+    }
+
     profileModal.addEventListener('click', (e) => {
-      if (e.target === profileModal || e.target.closest('#close-profile')) profileModal.style.display = 'none';
+      if (e.target === profileModal || e.target.closest('#close-profile')) {
+        profileModal.style.display = 'none';
+        return;
+      }
+      if (e.target.closest('#avatar-upload-btn') || e.target.closest('#avatar-upload-btn-text')) {
+        if (profilePhotoBusy) return;
+        const input = document.getElementById('avatar-file-input');
+        if (input) input.click();
+        return;
+      }
+      if (e.target.closest('#avatar-remove-btn')) removeProfilePhoto();
     });
+
+    profileModal.addEventListener('change', (e) => {
+      if (!e.target || e.target.id !== 'avatar-file-input') return;
+      const file = e.target.files && e.target.files[0];
+      if (file) uploadProfilePhoto(file);
+    });
+
+    document.addEventListener('error', (e) => {
+      const target = e.target;
+      if (target instanceof HTMLImageElement && target.classList.contains('avatar-img')) target.remove();
+    }, true);
 
     function groupStatuses(list) {
       const me = currentUser ? currentUser.user_id : '';
       const map = new Map();
       (list || []).forEach(s => {
-        if (!map.has(s.user_id)) map.set(s.user_id, { user_id: s.user_id, username: s.username, statuses: [] });
+        if (!map.has(s.user_id)) {
+          const member = membersCache.find(m => m.user_id === s.user_id);
+          map.set(s.user_id, {
+            user_id: s.user_id,
+            username: s.username,
+            avatar_url: s.avatar_url || (member && member.avatar_url) || '',
+            statuses: [],
+          });
+        }
         map.get(s.user_id).statuses.push(s);
       });
       const groups = Array.from(map.values());
@@ -2759,12 +2999,12 @@
         myStatusAvatar.classList.remove('ring-new');
       }
       const others = groups.filter(g => g.user_id !== me);
-      const hash = JSON.stringify(others.map(g => [g.user_id, g.username, g.latest, g.allViewed, g.statuses.length]));
+      const hash = JSON.stringify(others.map(g => [g.user_id, g.username, g.avatar_url || '', g.latest, g.allViewed, g.statuses.length]));
       if (hash === lastStatusHash) return;
       lastStatusHash = hash;
       statusListEl.innerHTML = others.map(g => `
         <button type="button" class="status-row" data-status-user="${escapeHtml(g.user_id)}" title="View status">
-          <span class="avatar ${g.allViewed ? 'ring-viewed' : 'ring-new'}">${escapeHtml(initials(g.username))}</span>
+          <span class="avatar ${g.allViewed ? 'ring-viewed' : 'ring-new'}">${avatarContent(g.username, g.avatar_url)}</span>
           <span class="status-info">
             <strong>${escapeHtml(g.username)}</strong>
             <span>${escapeHtml(relativeTime(g.latest))}</span>
@@ -2967,7 +3207,7 @@
         }
       });
 
-      statusViewerAvatar.textContent = initials(s.username);
+      statusViewerAvatar.innerHTML = avatarContent(s.username, s.avatar_url);
       statusViewerName.textContent = s.user_id === me ? 'My status' : s.username;
       statusViewerTime.textContent = relativeTime(s.timestamp);
 

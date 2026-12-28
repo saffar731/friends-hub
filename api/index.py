@@ -10,7 +10,7 @@ import time
 import uuid
 from functools import wraps
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 from flask import Flask, g, jsonify, request, send_file
@@ -34,6 +34,13 @@ DISAPPEARING_OPTIONS = {0: "off", 86400: "24 hours", 604800: "7 days"}
 MESSAGE_TYPES = ("text", "image", "video", "audio", "document")
 FORWARDABLE_TYPES = ("text", "image", "video", "audio", "document")
 EDITABLE_TYPES = ("text", "image", "video", "audio", "document")
+AVATAR_TYPES = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/avif": "avif",
+}
 
 BLOB_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
 BLOB_API_BASE = "https://vercel.com/api/blob"
@@ -104,6 +111,7 @@ _typing_users = {}
 _local_store = {
     "users": {},
     "passwords": {},
+    "avatars": {},
     "typing": {},
     "muted": [],
     "pinned_message": None,
@@ -325,6 +333,13 @@ def user_display_name(data, user_id: str) -> str:
     return stored or USER_DIRECTORY.get(user_id, {}).get("name", "Friend")
 
 
+def user_avatar_url(data, user_id: str) -> str:
+    avatars = data.get("avatars")
+    if not isinstance(avatars, dict):
+        return ""
+    return clean_media_url(avatars.get(user_id, ""))
+
+
 def clean_color(value, fallback: str) -> str:
     color = str(value or "").strip()
     return color if re.fullmatch(r"#[0-9a-fA-F]{6}", color) else fallback
@@ -335,6 +350,49 @@ def clean_media_url(value) -> str:
     if not url or len(url) > 1000:
         return ""
     return url if url.startswith("https://") else ""
+
+
+def sniff_image_type(payload: bytes) -> str:
+    if payload.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if payload[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(payload) >= 12 and payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        return "image/webp"
+    if len(payload) >= 16 and payload[4:8] == b"ftyp":
+        brands = payload[8:12] + payload[16:64]
+        if b"avif" in brands or b"avis" in brands:
+            return "image/avif"
+    return ""
+
+
+def is_avatar_blob_url(url: str) -> bool:
+    try:
+        parsed = urlparse(clean_media_url(url))
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme == "https"
+        and host.endswith(".public.blob.vercel-storage.com")
+        and parsed.path.startswith("/avatars/")
+    )
+
+
+def delete_blob_urls(urls):
+    if not BLOB_TOKEN or not urls:
+        return
+    try:
+        _session.post(
+            f"{BLOB_API_BASE}/delete",
+            headers={"content-type": "application/json"},
+            json={"urls": list(urls)},
+            timeout=6,
+        )
+    except Exception as e:
+        print(f"Blob delete error: {e}")
 
 
 def clean_reply(value):
@@ -484,6 +542,7 @@ def login():
             "username": display_name,
             "role": info["role"],
             "welcome": info["welcome"],
+            "avatar_url": user_avatar_url(data, user_id),
             "token": make_token(user_id),
         },
         "theme": data.get("theme", {}),
@@ -538,15 +597,22 @@ def get_messages(user_id):
         stored = data.get("users", {}).get(directory_id, {})
         online = bool(stored) and not stored.get("offline") and (now - stored.get("last_seen", 0)) < 35000
         name = user_display_name(data, directory_id)
+        avatar_url = user_avatar_url(data, directory_id)
         last_seen = int(stored.get("last_seen", 0) or 0)
         if online:
-            online_users.append({"user_id": directory_id, "username": name, "role": info["role"]})
+            online_users.append({
+                "user_id": directory_id,
+                "username": name,
+                "role": info["role"],
+                "avatar_url": avatar_url,
+            })
         members.append({
             "user_id": directory_id,
             "username": name,
             "role": info["role"],
             "online": online,
             "last_seen": last_seen,
+            "avatar_url": avatar_url,
         })
     members.sort(key=lambda m: (not m["online"], -m["last_seen"], m["username"].lower()))
 
@@ -565,6 +631,7 @@ def get_messages(user_id):
             "id": s.get("id"),
             "user_id": owner,
             "username": user_display_name(data, owner) if owner in USER_DIRECTORY else s.get("username", "Friend"),
+            "avatar_url": user_avatar_url(data, owner) if owner in USER_DIRECTORY else "",
             "type": s.get("type", "text"),
             "text": s.get("text", ""),
             "media_url": s.get("media_url", ""),
@@ -1096,6 +1163,107 @@ def upload_media(_user_id):
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/profile/photo", methods=["POST"])
+@login_required
+def upload_profile_photo(user_id):
+    if "file" not in request.files:
+        return jsonify({"error": "Choose a photo to upload."}), 400
+
+    file = request.files["file"]
+    if not file.filename:
+        return jsonify({"error": "Choose a photo to upload."}), 400
+
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type == "image/jpg":
+        content_type = "image/jpeg"
+    if content_type not in AVATAR_TYPES:
+        return jsonify({"error": "Profile photos must be JPG, PNG, GIF, WebP, or AVIF images."}), 400
+
+    if not BLOB_TOKEN:
+        return jsonify({
+            "error": "Photo storage is not configured. Connect the Blob store and redeploy."
+        }), 503
+
+    payload = file.read(MAX_UPLOAD_BYTES + 1)
+    if not payload:
+        return jsonify({"error": "The selected file is empty."}), 400
+    if len(payload) > MAX_UPLOAD_BYTES:
+        return jsonify({"error": "Photo is too large. Maximum size is 4 MB."}), 413
+    if sniff_image_type(payload) != content_type:
+        return jsonify({"error": "That file doesn't look like a valid image."}), 400
+
+    safe_name = f"avatars/{user_id}/{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.{AVATAR_TYPES[content_type]}"
+    headers = {
+        "x-content-type": content_type,
+        "x-vercel-blob-access": BLOB_ACCESS,
+        "x-add-random-suffix": "0",
+        "x-allow-overwrite": "0",
+        "x-cache-control-max-age": "31536000",
+    }
+    try:
+        resp = _session.put(
+            f"{BLOB_API_BASE}/?pathname={quote(safe_name, safe='')}",
+            headers=headers,
+            data=payload,
+            timeout=25,
+        )
+        resp.raise_for_status()
+        url = clean_media_url(resp.json().get("url"))
+    except Exception as e:
+        print(f"Avatar upload error: {e}")
+        return jsonify({"error": "Could not upload your photo. Please try again."}), 502
+    if not url:
+        return jsonify({"error": "Could not upload your photo. Please try again."}), 502
+
+    old_url = ""
+    saved = False
+    with _DATA_LOCK:
+        data = load_data()
+        avatars = data.get("avatars")
+        if not isinstance(avatars, dict):
+            avatars = {}
+            data["avatars"] = avatars
+        previous = avatars.get(user_id)
+        old_url = clean_media_url(previous)
+        avatars[user_id] = url
+        saved = save_data(data)
+        if not saved:
+            if previous is not None:
+                avatars[user_id] = previous
+            else:
+                avatars.pop(user_id, None)
+
+    if not saved:
+        if is_avatar_blob_url(url):
+            delete_blob_urls([url])
+        return jsonify({"error": "Could not save your photo. Please try again."}), 502
+
+    if old_url and old_url != url and is_avatar_blob_url(old_url):
+        delete_blob_urls([old_url])
+
+    return jsonify({"ok": True, "avatar_url": url})
+
+
+@app.route("/api/profile/photo", methods=["DELETE"])
+@login_required
+def delete_profile_photo(user_id):
+    old_url = ""
+    with _DATA_LOCK:
+        data = load_data()
+        avatars = data.get("avatars")
+        if isinstance(avatars, dict) and user_id in avatars:
+            raw_old = avatars.pop(user_id)
+            old_url = clean_media_url(raw_old)
+            if not save_data(data):
+                avatars[user_id] = raw_old
+                return jsonify({"error": "Could not remove your photo. Please try again."}), 502
+
+    if old_url and is_avatar_blob_url(old_url):
+        delete_blob_urls([old_url])
+
+    return jsonify({"ok": True, "avatar_url": ""})
 
 
 @app.route("/api/pin", methods=["POST"])
