@@ -9,7 +9,7 @@
   <title>Friends Hub</title>
   <link rel="preload" href="/static/fonts/space-grotesk-latin.woff2?v=1" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/static/fonts/material-symbols-subset.woff2?v=1" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="/static/app.css?v=3" />
+  <link rel="stylesheet" href="/static/app.css?v=4" />
 </head>
 <body>
 
@@ -88,20 +88,26 @@
             <div id="me-badge"></div>
           </div>
         </div>
+        <div class="search-wrap">
+          <span class="material-symbols-outlined" style="font-size:18px;color:var(--muted);">search</span>
+          <input type="text" id="search-input" placeholder="Search chat..." autocomplete="off" />
+          <span class="search-count" id="search-count"></span>
+          <button type="button" class="clear-search" id="clear-search" title="Clear search"><span class="material-symbols-outlined" style="font-size:18px;">close</span></button>
+        </div>
         <div class="header-actions">
-          <div class="search-wrap">
-            <span class="material-symbols-outlined" style="font-size:18px;color:var(--muted);">search</span>
-            <input type="text" id="search-input" placeholder="Search chat..." autocomplete="off" />
-            <span class="search-count" id="search-count"></span>
-            <button type="button" class="clear-search" id="clear-search" title="Clear search"><span class="material-symbols-outlined" style="font-size:18px;">close</span></button>
-          </div>
-          <button type="button" class="icon-btn" id="starred-btn" title="Starred messages">
+          <button type="button" class="icon-btn compact-only" id="search-toggle" title="Search chat" aria-label="Search chat" aria-expanded="false">
+            <span class="material-symbols-outlined">search</span>
+          </button>
+          <button type="button" class="icon-btn compact-btn" id="compact-toggle" title="Enter compact HUD mode" aria-label="Enter compact HUD mode" aria-pressed="false">
+            <span class="compact-btn-label">HUD</span>
+          </button>
+          <button type="button" class="icon-btn hdr-secondary" id="starred-btn" title="Starred messages">
             <span class="material-symbols-outlined">star</span>
           </button>
-          <button type="button" class="icon-btn" id="voice-call-btn" title="Start Voice Call Room">
+          <button type="button" class="icon-btn hdr-secondary" id="voice-call-btn" title="Start Voice Call Room">
             <span class="material-symbols-outlined">call</span>
           </button>
-          <button type="button" class="icon-btn" id="video-call-btn" title="Start Video Call Room">
+          <button type="button" class="icon-btn hdr-secondary" id="video-call-btn" title="Start Video Call Room">
             <span class="material-symbols-outlined">videocam</span>
           </button>
           <button class="icon-btn sos-btn" id="sos-btn" title="Emergency Message (Everyone)">
@@ -110,12 +116,24 @@
           <button class="icon-btn" id="notif-btn" title="Enable Notifications & Sound">
             <span class="material-symbols-outlined" id="notif-icon">notifications_off</span>
           </button>
-          <button class="icon-btn" id="theme-btn" title="Appearance (Admin)" style="display:none;">
+          <button class="icon-btn hdr-secondary" id="theme-btn" title="Appearance (Admin)" style="display:none;">
             <span class="material-symbols-outlined">palette</span>
           </button>
-          <button class="icon-btn" id="admin-btn" title="Admin Controls (Safwat)" style="display:none;">
+          <button class="icon-btn hdr-secondary" id="admin-btn" title="Admin Controls (Safwat)" style="display:none;">
             <span class="material-symbols-outlined">admin_panel_settings</span>
           </button>
+          <div class="header-more" id="header-more">
+            <button type="button" class="icon-btn" id="more-toggle" title="More actions" aria-label="More actions" aria-haspopup="menu" aria-expanded="false">
+              <span class="material-symbols-outlined">more_vert</span>
+            </button>
+            <div id="header-more-menu" role="menu" aria-label="More actions">
+              <button type="button" class="ctx-item" role="menuitem" data-more="starred"><span class="material-symbols-outlined">star</span>Starred messages</button>
+              <button type="button" class="ctx-item" role="menuitem" data-more="voice-call"><span class="material-symbols-outlined">call</span>Voice call room</button>
+              <button type="button" class="ctx-item" role="menuitem" data-more="video-call"><span class="material-symbols-outlined">videocam</span>Video call room</button>
+              <button type="button" class="ctx-item admin-only" role="menuitem" data-more="theme"><span class="material-symbols-outlined">palette</span>Appearance</button>
+              <button type="button" class="ctx-item admin-only" role="menuitem" data-more="admin"><span class="material-symbols-outlined">admin_panel_settings</span>Admin controls</button>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -506,6 +524,13 @@
     const contextMenuEl = document.getElementById('context-menu');
     const reactionPopover = document.getElementById('reaction-popover');
     const toastEl = document.getElementById('toast');
+    const chatHeader = document.querySelector('.chat-header');
+    const compactToggle = document.getElementById('compact-toggle');
+    const searchToggle = document.getElementById('search-toggle');
+    const headerMore = document.getElementById('header-more');
+    const moreToggle = document.getElementById('more-toggle');
+    const headerMoreMenu = document.getElementById('header-more-menu');
+    const compactQuery = window.matchMedia('(max-width: 900px), (max-height: 620px)');
 
     let currentUser = null;
     let pollTimer = null;
@@ -549,6 +574,9 @@
     let selectedStatusBg = '#0e7490';
     let pollDraftOptions = ['', ''];
     let profilePhotoBusy = false;
+    let outbox = [];
+    let compactPref = localStorage.getItem('friends_hub_compact');
+    let compactActive = false;
 
     function authHeaders(extra) {
       const headers = { ...(extra || {}) };
@@ -781,10 +809,12 @@
       loginView.style.display = 'none';
       chatView.style.display = 'grid';
       meBadge.textContent = `${currentUser.username} • ${currentUser.user_id}`;
-      if (currentUser.user_id === 'adminSafwat') {
+      const isAdminUser = currentUser.user_id === 'adminSafwat';
+      if (isAdminUser) {
         themeBtn.style.display = 'grid';
         adminBtn.style.display = 'grid';
       }
+      document.querySelectorAll('#header-more-menu .admin-only').forEach(el => el.classList.toggle('show', isAdminUser));
       pendingUnread = 0;
       unreadDividerId = null;
       lastMembersHash = '';
@@ -837,6 +867,7 @@
       clearTimeout(unreadDividerTimer);
       currentUser = null;
       allMessages = [];
+      outbox = [];
       knownMessageIds = new Set();
       membersCache = [];
       statusesCache = [];
@@ -853,6 +884,7 @@
       loginView.style.display = 'block';
       themeBtn.style.display = 'none';
       adminBtn.style.display = 'none';
+      document.querySelectorAll('#header-more-menu .admin-only').forEach(el => el.classList.remove('show'));
       loginError.textContent = message || '';
     }
 
@@ -1060,14 +1092,15 @@
       const q = searchQuery.trim().toLowerCase();
       const isAdmin = currentUser && currentUser.user_id === 'adminSafwat';
       const me = currentUser ? currentUser.user_id : '';
+      const source = combinedMessages();
       const filtered = q
-        ? allMessages.filter(m =>
+        ? source.filter(m =>
             (m.text && m.text.toLowerCase().includes(q)) ||
             (m.username && m.username.toLowerCase().includes(q)) ||
             (m.file_name && m.file_name.toLowerCase().includes(q)) ||
             (m.type === 'poll' && m.poll && (m.poll.question || '').toLowerCase().includes(q))
           )
-        : allMessages;
+        : source;
 
       searchCount.textContent = q ? `${filtered.length} found` : '';
       clearSearchBtn.style.display = q ? 'inline' : 'none';
@@ -1164,7 +1197,8 @@
           ? `<div class="reactions-bar">${Object.entries(rxCounts).map(([e, c]) => `<button type="button" class="reaction-pill ${(m.reactions || {})[me] === e ? 'mine-rx' : ''}" data-action="react" data-emoji="${escapeHtml(e)}" title="Tap to react or remove">${escapeHtml(e)}${c > 1 ? `<span>${c}</span>` : ''}</button>`).join('')}</div>`
           : '';
 
-        const actionsHtml = !m.deleted ? `<div class="msg-actions">
+        const sendState = m.pending || '';
+        const actionsHtml = !m.deleted && !sendState ? `<div class="msg-actions">
             <button type="button" data-action="react" data-emoji="👍" aria-label="React with thumbs up">👍</button>
             <button type="button" data-action="react" data-emoji="❤️" aria-label="React with heart">❤️</button>
             <button type="button" data-action="react" data-emoji="😂" aria-label="React with laughing emoji">😂</button>
@@ -1174,7 +1208,7 @@
           </div>` : '';
 
         const showText = m.text && m.type !== 'poll' && !(m.type === 'audio' && /^Voice message \(\d+:\d{2}\)$/.test(m.text));
-        const className = ['msg', isMine ? 'mine' : '', m.deleted ? 'deleted' : '', (m.type === 'poll' || m.type === 'document') ? 'wide' : ''].filter(Boolean).join(' ');
+        const className = ['msg', isMine ? 'mine' : '', m.deleted ? 'deleted' : '', sendState, (m.type === 'poll' || m.type === 'document') ? 'wide' : ''].filter(Boolean).join(' ');
 
         parts.push(`
           <div class="${className}" tabindex="0" data-msg-id="${msgId}">
@@ -1189,7 +1223,9 @@
               ${starredByMe ? '<span class="star-mark material-symbols-outlined" title="Starred by you">star</span>' : ''}
               ${m.edited ? '<span class="edited-mark">edited</span>' : ''}
               <span>${time}</span>
-              ${isMine ? `<button type="button" class="tick-btn ${othersReadCount > 0 ? 'seen' : ''}" data-action="receipts" aria-label="View message info">${othersReadCount > 0 ? '✓✓' : '✓'}</button>` : ''}
+              ${isMine && sendState === 'sending' ? '<span class="send-state sending">Sending…</span>' : ''}
+              ${isMine && sendState === 'failed' ? `<button type="button" class="send-state failed" data-action="retry-send" data-client-id="${escapeHtml(m.client_id)}" title="${escapeHtml(m.error || 'Could not send')}">Not sent · Retry</button>` : ''}
+              ${isMine && !sendState ? `<button type="button" class="tick-btn ${othersReadCount > 0 ? 'seen' : ''}" data-action="receipts" aria-label="View message info">${othersReadCount > 0 ? '✓✓' : '✓'}</button>` : ''}
             </div>
           </div>
         `);
@@ -1404,6 +1440,7 @@
           lastSeenMsgId = newest.id;
         }
 
+        const outboxPruned = pruneOutbox(msgs);
         const newHash = JSON.stringify(msgs.map(m => [
           m.id, m.type, m.deleted || false, m.text || '', m.edited || false, m.media_url || '',
           m.file_name || '', m.file_size || 0, m.forwarded || false, m.alert_color || '',
@@ -1411,7 +1448,7 @@
           m.reactions || {}, Object.keys(m.read_by || {}), m.starred_by || [],
           m.poll ? [m.poll.options || [], m.poll.votes || {}] : null,
         ]));
-        if (newHash === lastHash) return true;
+        if (newHash === lastHash && !outboxPruned) return true;
         allMessages = msgs;
         knownMessageIds = new Set(msgs.map(m => m.id));
         lastHash = newHash;
@@ -1560,6 +1597,119 @@
     function findMsgById(id) {
       return allMessages.find(m => m.id === id) || null;
     }
+
+    function makeClientId() {
+      return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    }
+
+    function confirmedClientIds(messages) {
+      const ids = new Set();
+      (messages || []).forEach(m => { if (m.client_id) ids.add(m.client_id); });
+      return ids;
+    }
+
+    function combinedMessages() {
+      if (!outbox.length) return allMessages;
+      const confirmed = confirmedClientIds(allMessages);
+      const pending = outbox.filter(p => !confirmed.has(p.client_id));
+      return pending.length ? [...allMessages, ...pending] : allMessages;
+    }
+
+    function pruneOutbox(messages) {
+      if (!outbox.length) return false;
+      const confirmed = confirmedClientIds(messages);
+      const before = outbox.length;
+      outbox = outbox.filter(p => !confirmed.has(p.client_id));
+      return outbox.length !== before;
+    }
+
+    function sendOptimisticText(text, reply) {
+      if (!currentUser) return;
+      const client_id = makeClientId();
+      outbox.push({
+        id: 'temp-' + client_id,
+        client_id,
+        user_id: currentUser.user_id,
+        username: currentUser.username,
+        text,
+        type: 'text',
+        reply_to: reply || null,
+        reactions: {},
+        read_by: { [currentUser.user_id]: currentUser.username },
+        deleted: false,
+        timestamp: Date.now(),
+        pending: 'sending',
+      });
+      renderMessages(true);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      pendingUnread = 0;
+      updateScrollButton();
+      deliverOutboxItem(client_id);
+    }
+
+    async function deliverOutboxItem(clientId) {
+      const item = outbox.find(p => p.client_id === clientId);
+      if (!item || item._inflight) return;
+      item._inflight = true;
+      let confirmed = null;
+      let failed = false;
+      try {
+        const res = await apiFetch('/api/messages', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: item.text, type: item.type, reply_to: item.reply_to || null, client_id: clientId }),
+        });
+        if (res.status === 401) {
+          item._inflight = false;
+          return;
+        }
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          confirmed = data && data.message;
+        } else {
+          const err = await res.json().catch(() => ({}));
+          item.error = err.error || 'Could not send.';
+          failed = true;
+        }
+      } catch {
+        item.error = 'No connection';
+        failed = true;
+      }
+      item._inflight = false;
+      if (failed) {
+        if (outbox.some(p => p.client_id === clientId)) {
+          item.pending = 'failed';
+          renderMessages(false);
+          showToast(item.error || 'Could not send.');
+        }
+        return;
+      }
+      outbox = outbox.filter(p => p.client_id !== clientId);
+      if (confirmed && confirmed.id && !allMessages.some(m => m.id === confirmed.id)) {
+        allMessages.push(confirmed);
+        knownMessageIds.add(confirmed.id);
+      }
+      renderMessages(true);
+      fetchMessages();
+    }
+
+    function retryOutboxItem(clientId) {
+      const item = outbox.find(p => p.client_id === clientId);
+      if (!item || item._inflight) return;
+      item.pending = 'sending';
+      delete item.error;
+      renderMessages(false);
+      deliverOutboxItem(clientId);
+    }
+
+    window.addEventListener('online', () => {
+      if (!currentUser) return;
+      const retry = outbox.filter(p => p.pending === 'failed');
+      retry.forEach(p => { p.pending = 'sending'; delete p.error; });
+      if (retry.length) renderMessages(false);
+      outbox.slice().forEach(p => deliverOutboxItem(p.client_id));
+      fetchMessages();
+    });
 
     let toastTimer = null;
     function showToast(text) {
@@ -1734,6 +1884,10 @@
         }
         return;
       }
+      if (action === 'retry-send') {
+        retryOutboxItem(actionEl.dataset.clientId);
+        return;
+      }
 
       const container = actionEl.closest('[data-msg-id]');
       const msg = container && findMsgById(container.dataset.msgId);
@@ -1752,6 +1906,7 @@
       if (contextMenuEl.style.display === 'block' && !contextMenuEl.contains(e.target) && !e.target.closest('[data-action="more"]')) closeContextMenu();
       if (reactionPopover.style.display === 'block' && !reactionPopover.contains(e.target) && !e.target.closest('[data-action="react-more"]')) hideReactionPopover();
       if (attachMenu.style.display === 'flex' && !attachMenu.contains(e.target) && !attachBtn.contains(e.target)) attachMenu.style.display = 'none';
+      if (headerMore && !headerMore.contains(e.target)) setMoreMenuOpen(false);
     });
 
     messagesEl.addEventListener('scroll', updateScrollButton);
@@ -1844,30 +1999,13 @@
 
       const text = msgInput.value.trim();
       if (!text) return;
-      const savedReply = replyTo;
+      const savedReply = replyTo ? { ...replyTo } : null;
       msgInput.value = '';
       replyTo = null;
       replyPreview.style.display = 'none';
       hideReactionPopover();
 
-      allMessages.push({
-        id: 'temp-' + Date.now(), user_id: currentUser.user_id, username: currentUser.username,
-        text, type: 'text', reply_to: savedReply, reactions: {}, read_by: { [currentUser.user_id]: currentUser.username },
-        deleted: false, timestamp: Date.now(),
-      });
-      renderMessages(true);
-
-      const res = await apiFetch('/api/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, type: 'text', reply_to: savedReply }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        if (err.error) showToast(err.error);
-        lastHash = '';
-      }
-      fetchMessages();
+      sendOptimisticText(text, savedReply);
     });
 
     attachBtn.addEventListener('click', (e) => {
@@ -2015,8 +2153,24 @@
 
     cancelRecBtn.addEventListener('click', () => { if (mediaRecorder && mediaRecorder.state === 'recording') { cancelRecording = true; mediaRecorder.stop(); } });
 
-    searchInput.addEventListener('input', () => { searchQuery = searchInput.value; renderMessages(false); });
-    clearSearchBtn.addEventListener('click', () => { searchInput.value = ''; searchQuery = ''; renderMessages(true); searchInput.focus(); });
+    searchInput.addEventListener('input', () => {
+      searchQuery = searchInput.value;
+      if (compactActive && searchQuery.trim()) {
+        chatHeader.classList.add('search-open');
+        searchToggle.setAttribute('aria-expanded', 'true');
+      }
+      renderMessages(false);
+    });
+    clearSearchBtn.addEventListener('click', () => {
+      searchInput.value = '';
+      searchQuery = '';
+      renderMessages(true);
+      if (compactActive) {
+        chatHeader.classList.remove('search-open');
+        searchToggle.setAttribute('aria-expanded', 'false');
+      }
+      searchInput.focus();
+    });
 
     const EMOJI_CATEGORIES = {
       '😀': ['😀','😁','😂','🤣','😃','😄','😅','😆','😉','😊','😍','🥰','😘','😎','🤩','🤔','🤗','😐','😑','🙄','😏','😮','😴','😌','😛','😜','🤪','🥺','😭','😡','🤯','🥳','😇','🤡','👻','💀'],
@@ -2116,7 +2270,78 @@
     sidebarToggle.addEventListener('click', () => setSidebarOpen(!sidebarEl.classList.contains('open')));
     sidebarBackdrop.addEventListener('click', () => setSidebarOpen(false));
     window.addEventListener('resize', () => {
-      if (window.innerWidth > 720 && sidebarEl.classList.contains('open')) setSidebarOpen(false);
+      if (!compactActive && window.innerWidth > 720 && sidebarEl.classList.contains('open')) setSidebarOpen(false);
+    });
+
+    function setMoreMenuOpen(open) {
+      if (!headerMoreMenu || !moreToggle) return;
+      headerMoreMenu.classList.toggle('open', open);
+      moreToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+
+    moreToggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setMoreMenuOpen(!headerMoreMenu.classList.contains('open'));
+    });
+
+    headerMoreMenu.addEventListener('click', (e) => {
+      const item = e.target.closest('[data-more]');
+      if (!item) return;
+      setMoreMenuOpen(false);
+      const targets = {
+        starred: starredBtn,
+        'voice-call': voiceCallBtn,
+        'video-call': videoCallBtn,
+        theme: themeBtn,
+        admin: adminBtn,
+      };
+      const target = targets[item.dataset.more];
+      if (target) target.click();
+    });
+
+    function resolveCompact() {
+      if (compactPref === 'on') return true;
+      if (compactPref === 'off') return false;
+      return compactQuery.matches;
+    }
+
+    function applyCompact() {
+      compactActive = resolveCompact();
+      document.body.classList.toggle('compact', compactActive);
+      compactToggle.classList.toggle('active', compactActive);
+      compactToggle.setAttribute('aria-pressed', compactActive ? 'true' : 'false');
+      const label = compactActive ? 'Exit compact HUD mode' : 'Enter compact HUD mode';
+      compactToggle.title = label;
+      compactToggle.setAttribute('aria-label', label);
+      if (!compactActive) {
+        chatHeader.classList.remove('search-open');
+        searchToggle.setAttribute('aria-expanded', 'false');
+        setMoreMenuOpen(false);
+        if (sidebarEl.classList.contains('open')) setSidebarOpen(false);
+      } else if (searchQuery.trim()) {
+        chatHeader.classList.add('search-open');
+        searchToggle.setAttribute('aria-expanded', 'true');
+      }
+    }
+
+    compactToggle.addEventListener('click', () => {
+      compactPref = compactActive ? 'off' : 'on';
+      localStorage.setItem('friends_hub_compact', compactPref);
+      applyCompact();
+      showToast(compactActive ? 'Compact HUD mode on' : 'Compact HUD mode off');
+    });
+
+    const onCompactQueryChange = () => { if (!compactPref) applyCompact(); };
+    if (typeof compactQuery.addEventListener === 'function') compactQuery.addEventListener('change', onCompactQueryChange);
+    else if (typeof compactQuery.addListener === 'function') compactQuery.addListener(onCompactQueryChange);
+
+    searchToggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setMoreMenuOpen(false);
+      const open = chatHeader.classList.contains('search-open');
+      chatHeader.classList.toggle('search-open', !open);
+      searchToggle.setAttribute('aria-expanded', !open ? 'true' : 'false');
+      if (!open) searchInput.focus();
     });
 
     function initials(name) {
@@ -2834,6 +3059,12 @@
       if (lightbox.style.display === 'flex') { closeLightbox(); return; }
       if (sidebarEl && sidebarEl.classList.contains('open')) { setSidebarOpen(false); return; }
       if (editTarget) { cancelEditMode(true); return; }
+      if (headerMoreMenu.classList.contains('open')) { setMoreMenuOpen(false); return; }
+      if (chatHeader.classList.contains('search-open')) {
+        chatHeader.classList.remove('search-open');
+        searchToggle.setAttribute('aria-expanded', 'false');
+        if (!searchQuery.trim()) return;
+      }
       closeContextMenu();
       hideReactionPopover();
       attachMenu.style.display = 'none';
@@ -2845,6 +3076,7 @@
 
     initStatusSwatches();
     renderMyAvatar();
+    applyCompact();
 
     function escapeHtml(str) {
       return String(str ?? '')

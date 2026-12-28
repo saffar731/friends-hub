@@ -331,8 +331,8 @@ def verify_token(token: str):
 def current_user_id():
     header = request.headers.get("Authorization", "")
     token = header[7:].strip() if header.startswith("Bearer ") else ""
-    if not token:
-        # navigator.sendBeacon cannot set headers, so heartbeat also accepts a body token.
+    if not token and request.endpoint == "heartbeat":
+        # navigator.sendBeacon cannot set headers, so the offline heartbeat takes a body token.
         body = request.get_json(silent=True)
         if isinstance(body, dict):
             token = str(body.get("token", "")).strip()
@@ -494,6 +494,17 @@ def set_security_headers(response):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob: https:; "
+        "media-src 'self' blob: https:; "
+        "font-src 'self'; "
+        "connect-src 'self'; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'",
+    )
     if request.is_secure or request.headers.get("X-Forwarded-Proto") == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=63072000")
 
@@ -602,6 +613,35 @@ def check_id():
     })
 
 
+_login_failures = {}
+LOGIN_MAX_FAILURES = 10
+LOGIN_WINDOW_SECONDS = 300
+
+
+def _prune_login_failures(now: float):
+    if len(_login_failures) < 200:
+        return
+    for key in sorted(_login_failures, key=lambda k: _login_failures[k][-1])[:100]:
+        if now - _login_failures[key][-1] >= LOGIN_WINDOW_SECONDS:
+            _login_failures.pop(key, None)
+
+
+def login_throttled(user_id: str) -> bool:
+    now = time.time()
+    attempts = [t for t in _login_failures.get(user_id, []) if now - t < LOGIN_WINDOW_SECONDS]
+    if attempts:
+        _login_failures[user_id] = attempts
+    else:
+        _login_failures.pop(user_id, None)
+    return len(attempts) >= LOGIN_MAX_FAILURES
+
+
+def record_login_failure(user_id: str):
+    now = time.time()
+    _prune_login_failures(now)
+    _login_failures.setdefault(user_id, []).append(now)
+
+
 @app.route("/api/login", methods=["POST"])
 def login():
     body = request.get_json(silent=True) or {}
@@ -613,6 +653,8 @@ def login():
         return jsonify({"error": "Invalid User ID."}), 403
     if len(password) < 4 or len(password) > 128:
         return jsonify({"error": "Password must be between 4 and 128 characters."}), 400
+    if login_throttled(user_id):
+        return jsonify({"error": "Too many attempts. Please wait a few minutes and try again."}), 429
 
     info = USER_DIRECTORY[user_id]
     display_name = username or info["name"]
@@ -624,7 +666,9 @@ def login():
 
         if stored:
             if not verify_password(stored, password):
+                record_login_failure(user_id)
                 return jsonify({"error": "Wrong password for this User ID."}), 401
+            _login_failures.pop(user_id, None)
             if not is_current_hash(stored):
                 passwords[user_id] = generate_password_hash(password)
         else:
@@ -779,6 +823,7 @@ def get_messages(user_id):
 def send_message(user_id):
     body = request.get_json(silent=True) or {}
     text = str(body.get("text", "")).strip()[:MAX_TEXT_LEN]
+    client_id = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("client_id", "")))[:64]
     msg_type = body.get("type", "text")
     if msg_type not in MESSAGE_TYPES:
         msg_type = "text"
@@ -804,6 +849,12 @@ def send_message(user_id):
         if is_muted(data, user_id):
             return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
 
+        if client_id:
+            # Retries reuse the client id, so a re-sent optimistic message never duplicates.
+            for existing in data.get("messages", []):
+                if existing.get("client_id") == client_id and existing.get("user_id") == user_id:
+                    return jsonify({"ok": True, "message": existing, "duplicate": True})
+
         username = user_display_name(data, user_id)
         data.setdefault("users", {})[user_id] = {
             "username": username,
@@ -826,6 +877,8 @@ def send_message(user_id):
             "deleted": False,
             "timestamp": int(time.time() * 1000),
         }
+        if client_id:
+            msg["client_id"] = client_id
         if msg_type == "document":
             msg["file_name"] = file_name
             msg["file_size"] = file_size
@@ -904,7 +957,7 @@ def react_message(user_id, msg_id):
     with _DATA_LOCK:
         data = load_data()
         for m in data.get("messages", []):
-            if m.get("id") == msg_id:
+            if m.get("id") == msg_id and not m.get("deleted") and user_id not in (m.get("deleted_for") or []):
                 reactions = m.setdefault("reactions", {})
                 if reactions.get(user_id) == emoji:
                     del reactions[user_id]
@@ -1249,6 +1302,10 @@ def upload_media(_user_id):
         return jsonify({"error": "Empty file."}), 400
     if len(payload) > MAX_UPLOAD_BYTES:
         return jsonify({"error": "File is too large. Maximum size is 4 MB."}), 413
+    if content_type.startswith("image/"):
+        detected = sniff_image_type(payload)
+        if detected and detected != content_type:
+            return jsonify({"error": "That file doesn't look like a valid image."}), 400
 
     base_name = secure_filename(file.filename) or "upload"
     safe_name = f"media/{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}_{base_name[:80]}"
@@ -1274,7 +1331,8 @@ def upload_media(_user_id):
             "size": len(payload),
         })
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print(f"Upload error: {e}")
+        return jsonify({"error": "Upload failed. Please try again."}), 502
 
 
 @app.route("/api/profile/photo", methods=["POST"])
@@ -1382,22 +1440,22 @@ def delete_profile_photo(user_id):
 @admin_required
 def pin_message(_user_id):
     body = request.get_json(silent=True) or {}
-    data = load_data()
     msg_id = str(body.get("msg_id") or "").strip()[:80]
     text = str(body.get("text", "")).strip()[:200]
     username = str(body.get("username", "Safwat")).strip()[:60] or "Safwat"
 
-    if not text and msg_id:
-        for m in data.get("messages", []):
-            if m.get("id") == msg_id:
-                text = (m.get("text") or "Media announcement")[:200]
-                username = m.get("username", "Safwat")
-                break
-
-    if not text:
-        return jsonify({"error": "Announcement text is required."}), 400
-
     with _DATA_LOCK:
+        data = load_data()
+        if not text and msg_id:
+            for m in data.get("messages", []):
+                if m.get("id") == msg_id:
+                    text = (m.get("text") or "Media announcement")[:200]
+                    username = m.get("username", "Safwat")
+                    break
+
+        if not text:
+            return jsonify({"error": "Announcement text is required."}), 400
+
         data["pinned_message"] = {
             "id": msg_id or str(uuid.uuid4()),
             "text": text,
@@ -1405,7 +1463,8 @@ def pin_message(_user_id):
             "pinned_at": int(time.time() * 1000),
         }
         save_data(data)
-    return jsonify({"ok": True, "pinned_message": data["pinned_message"]})
+        pinned = data["pinned_message"]
+    return jsonify({"ok": True, "pinned_message": pinned})
 
 
 @app.route("/api/pin/clear", methods=["POST"])
