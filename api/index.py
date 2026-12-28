@@ -1,4 +1,5 @@
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -7,19 +8,21 @@ import re
 import secrets
 import threading
 import time
+import mimetypes
 import uuid
 from functools import wraps
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
 import requests
-from flask import Flask, g, jsonify, request, send_file
+from flask import Flask, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
+mimetypes.add_type("font/woff2", ".woff2")
 app = Flask(__name__, static_folder=str(STATIC_DIR))
 app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 + 256 * 1024
 
@@ -105,6 +108,9 @@ if BLOB_TOKEN:
         "x-vercel-blob-store-id": BLOB_STORE_ID,
     })
 
+# Public blob reads reuse connections without the API credentials attached.
+_cdn_session = requests.Session()
+
 _DATA_LOCK = threading.RLock()
 _typing_users = {}
 
@@ -120,14 +126,36 @@ _local_store = {
     "statuses": [],
     "disappearing": 0,
     "theme": {
-        "accent": "#00a884",
-        "bg": "#0b141a",
-        "surface": "#111b21",
+        "accent": "#2de2e6",
+        "bg": "#050a13",
+        "surface": "#0b1424",
         "wallpaper": "default",
     },
 }
 
+DEFAULT_THEME = {
+    "accent": "#2de2e6",
+    "bg": "#050a13",
+    "surface": "#0b1424",
+    "wallpaper": "default",
+}
+LEGACY_DEFAULT_THEME = {"accent": "#00a884", "bg": "#0b141a", "surface": "#111b21"}
+
+
+def theme_payload(data):
+    theme = data.get("theme")
+    if not isinstance(theme, dict) or not theme:
+        return dict(DEFAULT_THEME)
+    # Snapshots saved before the HUD palette only hold the old default colors.
+    if all(theme.get(key) == value for key, value in LEGACY_DEFAULT_THEME.items()):
+        return dict(DEFAULT_THEME)
+    return {**DEFAULT_THEME, **theme}
+
 _cache_data = None
+_cache_fetched_at = 0.0
+# Short-lived read cache so concurrent pollers on the same instance share one
+# Blob round trip. Writes always read fresh data.
+_READ_CACHE_TTL = 0.5
 
 
 def hash_pw_legacy(pw: str) -> str:
@@ -171,7 +199,7 @@ def _load_data_fresh():
         urls = _data_blob_urls()
         for index, url in enumerate(urls):
             try:
-                data_resp = requests.get(url, timeout=4)
+                data_resp = _cdn_session.get(url, timeout=4)
                 if data_resp.status_code != 200:
                     continue
                 payload = data_resp.json()
@@ -191,13 +219,26 @@ def _load_data_fresh():
 
 def load_data():
     # One read per request: the auth check and the handler share the same snapshot.
+    global _cache_fetched_at
     try:
         cached = g.get("friends_hub_data")
     except RuntimeError:
         cached = None
     if cached is not None:
         return cached
-    data = _load_data_fresh()
+    try:
+        is_get = request.method == "GET"
+    except RuntimeError:
+        is_get = False
+    if (
+        is_get
+        and _cache_data is not None
+        and (time.monotonic() - _cache_fetched_at) < _READ_CACHE_TTL
+    ):
+        data = _cache_data
+    else:
+        data = _load_data_fresh()
+        _cache_fetched_at = time.monotonic()
     try:
         g.friends_hub_data = data
     except RuntimeError:
@@ -206,9 +247,10 @@ def load_data():
 
 
 def save_data(data):
-    global _local_store, _cache_data
+    global _local_store, _cache_data, _cache_fetched_at
     _local_store = data
     _cache_data = data
+    _cache_fetched_at = time.monotonic()
     try:
         g.friends_hub_data = data
     except RuntimeError:
@@ -289,8 +331,8 @@ def verify_token(token: str):
 def current_user_id():
     header = request.headers.get("Authorization", "")
     token = header[7:].strip() if header.startswith("Bearer ") else ""
-    if not token:
-        # navigator.sendBeacon cannot set headers, so heartbeat also accepts a body token.
+    if not token and request.endpoint == "heartbeat":
+        # navigator.sendBeacon cannot set headers, so the offline heartbeat takes a body token.
         body = request.get_json(silent=True)
         if isinstance(body, dict):
             token = str(body.get("token", "")).strip()
@@ -452,6 +494,40 @@ def set_security_headers(response):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob: https:; "
+        "media-src 'self' blob: https:; "
+        "font-src 'self'; "
+        "connect-src 'self'; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'",
+    )
+    if request.is_secure or request.headers.get("X-Forwarded-Proto") == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=63072000")
+
+    if request.path.startswith("/static/"):
+        # Static assets are content-addressed by the ?v= query in the page.
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+
+    # The HTML entry point is compressed once in serve_index; compress JSON here.
+    accepts_gzip = "gzip" in (request.headers.get("Accept-Encoding") or "").lower()
+    if (
+        accepts_gzip
+        and response.status_code == 200
+        and "Content-Encoding" not in response.headers
+        and response.mimetype in ("application/json", "text/css", "application/javascript", "text/javascript")
+    ):
+        if response.direct_passthrough:
+            response.direct_passthrough = False
+        body = response.get_data()
+        if len(body) > 512:
+            response.set_data(gzip.compress(body, compresslevel=5))
+            response.headers["Content-Encoding"] = "gzip"
+            vary = response.headers.get("Vary")
+            response.headers["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
     return response
 
 
@@ -460,12 +536,59 @@ def file_too_large(_error):
     return jsonify({"error": "File is too large. Maximum size is 4 MB."}), 413
 
 
+_index_file_cache = {"stamp": None, "raw": b"", "gz": b"", "etag": ""}
+
+
+def _read_index_file():
+    path = STATIC_DIR / "index.html"
+    stat = path.stat()
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    if _index_file_cache["stamp"] != stamp:
+        raw = path.read_bytes()
+        _index_file_cache.update({
+            "stamp": stamp,
+            "raw": raw,
+            "gz": gzip.compress(raw, compresslevel=6),
+            "etag": '"' + hashlib.sha256(raw).hexdigest()[:20] + '"',
+        })
+    return _index_file_cache
+
+
 @app.route("/", methods=["GET"])
 def serve_index():
-    index_file = STATIC_DIR / "index.html"
-    if not index_file.exists():
+    try:
+        cached = _read_index_file()
+    except FileNotFoundError:
         return jsonify({"error": "index.html not found"}), 404
-    return send_file(index_file)
+
+    if request.headers.get("If-None-Match") == cached["etag"]:
+        resp = app.response_class(status=304)
+        resp.headers["ETag"] = cached["etag"]
+        resp.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+        return resp
+
+    use_gzip = "gzip" in (request.headers.get("Accept-Encoding") or "").lower()
+    resp = app.response_class(cached["gz"] if use_gzip else cached["raw"], mimetype="text/html")
+    resp.headers["Content-Type"] = "text/html; charset=utf-8"
+    resp.headers["ETag"] = cached["etag"]
+    resp.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+    resp.headers["Vary"] = "Accept-Encoding"
+    if use_gzip:
+        resp.headers["Content-Encoding"] = "gzip"
+    return resp
+
+
+def json_etag_response(payload):
+    """JSON response with a weak ETag so unchanged polls cost a 304 with no body."""
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    etag = 'W/"' + hashlib.sha1(body).hexdigest() + '"'
+    if request.headers.get("If-None-Match") == etag:
+        resp = app.response_class(status=304)
+    else:
+        resp = app.response_class(body, mimetype="application/json")
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "private, no-cache"
+    return resp
 
 
 @app.route("/api/health", methods=["GET"])
@@ -490,6 +613,35 @@ def check_id():
     })
 
 
+_login_failures = {}
+LOGIN_MAX_FAILURES = 10
+LOGIN_WINDOW_SECONDS = 300
+
+
+def _prune_login_failures(now: float):
+    if len(_login_failures) < 200:
+        return
+    for key in sorted(_login_failures, key=lambda k: _login_failures[k][-1])[:100]:
+        if now - _login_failures[key][-1] >= LOGIN_WINDOW_SECONDS:
+            _login_failures.pop(key, None)
+
+
+def login_throttled(user_id: str) -> bool:
+    now = time.time()
+    attempts = [t for t in _login_failures.get(user_id, []) if now - t < LOGIN_WINDOW_SECONDS]
+    if attempts:
+        _login_failures[user_id] = attempts
+    else:
+        _login_failures.pop(user_id, None)
+    return len(attempts) >= LOGIN_MAX_FAILURES
+
+
+def record_login_failure(user_id: str):
+    now = time.time()
+    _prune_login_failures(now)
+    _login_failures.setdefault(user_id, []).append(now)
+
+
 @app.route("/api/login", methods=["POST"])
 def login():
     body = request.get_json(silent=True) or {}
@@ -501,6 +653,8 @@ def login():
         return jsonify({"error": "Invalid User ID."}), 403
     if len(password) < 4 or len(password) > 128:
         return jsonify({"error": "Password must be between 4 and 128 characters."}), 400
+    if login_throttled(user_id):
+        return jsonify({"error": "Too many attempts. Please wait a few minutes and try again."}), 429
 
     info = USER_DIRECTORY[user_id]
     display_name = username or info["name"]
@@ -512,7 +666,9 @@ def login():
 
         if stored:
             if not verify_password(stored, password):
+                record_login_failure(user_id)
                 return jsonify({"error": "Wrong password for this User ID."}), 401
+            _login_failures.pop(user_id, None)
             if not is_current_hash(stored):
                 passwords[user_id] = generate_password_hash(password)
         else:
@@ -545,7 +701,7 @@ def login():
             "avatar_url": user_avatar_url(data, user_id),
             "token": make_token(user_id),
         },
-        "theme": data.get("theme", {}),
+        "theme": theme_payload(data),
     })
 
 
@@ -642,7 +798,7 @@ def get_messages(user_id):
     statuses.sort(key=lambda s: s["timestamp"])
 
     muted_list = data.get("muted", [])
-    return jsonify({
+    return json_etag_response({
         "messages": visible,
         "newly_read_ids": newly_read_ids,
         "online_users": online_users,
@@ -658,7 +814,7 @@ def get_messages(user_id):
             "color": "#ef4444",
             "sound": True,
         }),
-        "theme": data.get("theme", {}),
+        "theme": theme_payload(data),
     })
 
 
@@ -667,6 +823,7 @@ def get_messages(user_id):
 def send_message(user_id):
     body = request.get_json(silent=True) or {}
     text = str(body.get("text", "")).strip()[:MAX_TEXT_LEN]
+    client_id = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("client_id", "")))[:64]
     msg_type = body.get("type", "text")
     if msg_type not in MESSAGE_TYPES:
         msg_type = "text"
@@ -692,6 +849,12 @@ def send_message(user_id):
         if is_muted(data, user_id):
             return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
 
+        if client_id:
+            # Retries reuse the client id, so a re-sent optimistic message never duplicates.
+            for existing in data.get("messages", []):
+                if existing.get("client_id") == client_id and existing.get("user_id") == user_id:
+                    return jsonify({"ok": True, "message": existing, "duplicate": True})
+
         username = user_display_name(data, user_id)
         data.setdefault("users", {})[user_id] = {
             "username": username,
@@ -714,6 +877,8 @@ def send_message(user_id):
             "deleted": False,
             "timestamp": int(time.time() * 1000),
         }
+        if client_id:
+            msg["client_id"] = client_id
         if msg_type == "document":
             msg["file_name"] = file_name
             msg["file_size"] = file_size
@@ -792,7 +957,7 @@ def react_message(user_id, msg_id):
     with _DATA_LOCK:
         data = load_data()
         for m in data.get("messages", []):
-            if m.get("id") == msg_id:
+            if m.get("id") == msg_id and not m.get("deleted") and user_id not in (m.get("deleted_for") or []):
                 reactions = m.setdefault("reactions", {})
                 if reactions.get(user_id) == emoji:
                     del reactions[user_id]
@@ -1137,6 +1302,10 @@ def upload_media(_user_id):
         return jsonify({"error": "Empty file."}), 400
     if len(payload) > MAX_UPLOAD_BYTES:
         return jsonify({"error": "File is too large. Maximum size is 4 MB."}), 413
+    if content_type.startswith("image/"):
+        detected = sniff_image_type(payload)
+        if detected and detected != content_type:
+            return jsonify({"error": "That file doesn't look like a valid image."}), 400
 
     base_name = secure_filename(file.filename) or "upload"
     safe_name = f"media/{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}_{base_name[:80]}"
@@ -1162,7 +1331,8 @@ def upload_media(_user_id):
             "size": len(payload),
         })
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print(f"Upload error: {e}")
+        return jsonify({"error": "Upload failed. Please try again."}), 502
 
 
 @app.route("/api/profile/photo", methods=["POST"])
@@ -1270,22 +1440,22 @@ def delete_profile_photo(user_id):
 @admin_required
 def pin_message(_user_id):
     body = request.get_json(silent=True) or {}
-    data = load_data()
     msg_id = str(body.get("msg_id") or "").strip()[:80]
     text = str(body.get("text", "")).strip()[:200]
     username = str(body.get("username", "Safwat")).strip()[:60] or "Safwat"
 
-    if not text and msg_id:
-        for m in data.get("messages", []):
-            if m.get("id") == msg_id:
-                text = (m.get("text") or "Media announcement")[:200]
-                username = m.get("username", "Safwat")
-                break
-
-    if not text:
-        return jsonify({"error": "Announcement text is required."}), 400
-
     with _DATA_LOCK:
+        data = load_data()
+        if not text and msg_id:
+            for m in data.get("messages", []):
+                if m.get("id") == msg_id:
+                    text = (m.get("text") or "Media announcement")[:200]
+                    username = m.get("username", "Safwat")
+                    break
+
+        if not text:
+            return jsonify({"error": "Announcement text is required."}), 400
+
         data["pinned_message"] = {
             "id": msg_id or str(uuid.uuid4()),
             "text": text,
@@ -1293,7 +1463,8 @@ def pin_message(_user_id):
             "pinned_at": int(time.time() * 1000),
         }
         save_data(data)
-    return jsonify({"ok": True, "pinned_message": data["pinned_message"]})
+        pinned = data["pinned_message"]
+    return jsonify({"ok": True, "pinned_message": pinned})
 
 
 @app.route("/api/pin/clear", methods=["POST"])
@@ -1343,9 +1514,9 @@ def update_theme(_user_id):
     with _DATA_LOCK:
         data = load_data()
         data["theme"] = {
-            "accent": clean_color(body.get("accent"), "#00a884"),
-            "bg": clean_color(body.get("bg"), "#0b141a"),
-            "surface": clean_color(body.get("surface"), "#111b21"),
+            "accent": clean_color(body.get("accent"), DEFAULT_THEME["accent"]),
+            "bg": clean_color(body.get("bg"), DEFAULT_THEME["bg"]),
+            "surface": clean_color(body.get("surface"), DEFAULT_THEME["surface"]),
             "wallpaper": wallpaper,
         }
         save_data(data)
