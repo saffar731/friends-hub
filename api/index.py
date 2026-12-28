@@ -26,6 +26,14 @@ app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 + 256 * 1024
 ADMIN_ID = "adminSafwat"
 TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024
+MAX_TEXT_LEN = 2000
+EDIT_WINDOW_MS = 15 * 60 * 1000
+STATUS_TTL_MS = 24 * 60 * 60 * 1000
+MAX_STATUSES = 60
+DISAPPEARING_OPTIONS = {0: "off", 86400: "24 hours", 604800: "7 days"}
+MESSAGE_TYPES = ("text", "image", "video", "audio", "document")
+FORWARDABLE_TYPES = ("text", "image", "video", "audio", "document")
+EDITABLE_TYPES = ("text", "image", "video", "audio", "document")
 
 BLOB_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
 BLOB_API_BASE = "https://vercel.com/api/blob"
@@ -101,6 +109,8 @@ _local_store = {
     "pinned_message": None,
     "emergency_presets": {},
     "messages": [],
+    "statuses": [],
+    "disappearing": 0,
     "theme": {
         "accent": "#00a884",
         "bg": "#0b141a",
@@ -340,6 +350,39 @@ def clean_reply(value):
     }
 
 
+def clean_file_name(value) -> str:
+    name = re.sub(r"[\x00-\x1f\x7f]", "", str(value or "")).replace("\\", "/")
+    name = name.rsplit("/", 1)[-1].strip()
+    return name[:120]
+
+
+def purge_expired(data) -> bool:
+    """Drop expired statuses and messages past the disappearing-messages timer."""
+    now = int(time.time() * 1000)
+    changed = False
+
+    statuses = data.get("statuses")
+    if statuses is not None:
+        kept_statuses = [s for s in statuses if now - int(s.get("timestamp", 0)) < STATUS_TTL_MS]
+        if len(kept_statuses) != len(statuses):
+            data["statuses"] = kept_statuses
+            changed = True
+
+    ttl = int(data.get("disappearing") or 0)
+    if ttl > 0:
+        messages = data.get("messages", [])
+        kept_messages = [m for m in messages if now - int(m.get("timestamp", 0)) < ttl * 1000]
+        if len(kept_messages) != len(messages):
+            data["messages"] = kept_messages
+            changed = True
+
+    return changed
+
+
+def is_muted(data, user_id: str) -> bool:
+    return user_id in data.get("muted", []) and user_id != ADMIN_ID
+
+
 def trim_messages(data):
     if len(data.get("messages", [])) > 150:
         data["messages"] = data["messages"][-150:]
@@ -470,27 +513,42 @@ def set_typing(user_id):
 @app.route("/api/messages", methods=["GET"])
 @login_required
 def get_messages(user_id):
-    data = load_data()
-    now = int(time.time() * 1000)
+    with _DATA_LOCK:
+        data = load_data()
+        changed = purge_expired(data)
+        now = int(time.time() * 1000)
 
-    viewer_name = user_display_name(data, user_id)
-    changed = False
-    for m in data.get("messages", [])[-30:]:
-        if m.get("type") == "system":
-            continue
-        read_by = m.setdefault("read_by", {})
-        if user_id not in read_by:
-            read_by[user_id] = viewer_name
-            changed = True
-    if changed:
-        with _DATA_LOCK:
+        # Messages this user removed from their own view stay hidden for them only.
+        visible = [m for m in data.get("messages", []) if user_id not in (m.get("deleted_for") or [])]
+
+        viewer_name = user_display_name(data, user_id)
+        newly_read_ids = []
+        for m in [m for m in visible if m.get("type") != "system"][-30:]:
+            read_by = m.setdefault("read_by", {})
+            if user_id not in read_by:
+                read_by[user_id] = viewer_name
+                newly_read_ids.append(m.get("id"))
+                changed = True
+        if changed:
             save_data(data)
 
-    online_users = [
-        {"user_id": uid, "username": info["username"], "role": info.get("role", "member")}
-        for uid, info in data.get("users", {}).items()
-        if not info.get("offline") and (now - info.get("last_seen", 0)) < 35000
-    ]
+    online_users = []
+    members = []
+    for directory_id, info in USER_DIRECTORY.items():
+        stored = data.get("users", {}).get(directory_id, {})
+        online = bool(stored) and not stored.get("offline") and (now - stored.get("last_seen", 0)) < 35000
+        name = user_display_name(data, directory_id)
+        last_seen = int(stored.get("last_seen", 0) or 0)
+        if online:
+            online_users.append({"user_id": directory_id, "username": name, "role": info["role"]})
+        members.append({
+            "user_id": directory_id,
+            "username": name,
+            "role": info["role"],
+            "online": online,
+            "last_seen": last_seen,
+        })
+    members.sort(key=lambda m: (not m["online"], -m["last_seen"], m["username"].lower()))
 
     typing_users = [
         {"user_id": uid, "username": info["username"]}
@@ -498,14 +556,36 @@ def get_messages(user_id):
         if info.get("expires_at", 0) > now and uid != user_id
     ]
 
+    statuses = []
+    for s in data.get("statuses", []):
+        if now - int(s.get("timestamp", 0)) >= STATUS_TTL_MS:
+            continue
+        owner = s.get("user_id")
+        statuses.append({
+            "id": s.get("id"),
+            "user_id": owner,
+            "username": user_display_name(data, owner) if owner in USER_DIRECTORY else s.get("username", "Friend"),
+            "type": s.get("type", "text"),
+            "text": s.get("text", ""),
+            "media_url": s.get("media_url", ""),
+            "bg": s.get("bg", "#00a884"),
+            "timestamp": int(s.get("timestamp", 0)),
+            "viewed_by": s.get("viewed_by") or {},
+        })
+    statuses.sort(key=lambda s: s["timestamp"])
+
     muted_list = data.get("muted", [])
     return jsonify({
-        "messages": data.get("messages", []),
+        "messages": visible,
+        "newly_read_ids": newly_read_ids,
         "online_users": online_users,
+        "members": members,
         "typing_users": typing_users,
+        "statuses": statuses,
         "pinned_message": data.get("pinned_message"),
         "is_muted": user_id in muted_list,
         "muted_users": muted_list if user_id == ADMIN_ID else [],
+        "disappearing_seconds": int(data.get("disappearing") or 0),
         "emergency_preset": data.get("emergency_presets", {}).get(user_id, {
             "text": "EMERGENCY! Please check the chat right now!",
             "color": "#ef4444",
@@ -519,19 +599,30 @@ def get_messages(user_id):
 @login_required
 def send_message(user_id):
     body = request.get_json(silent=True) or {}
-    text = str(body.get("text", "")).strip()[:2000]
+    text = str(body.get("text", "")).strip()[:MAX_TEXT_LEN]
     msg_type = body.get("type", "text")
-    if msg_type not in ("text", "image", "video", "audio"):
+    if msg_type not in MESSAGE_TYPES:
         msg_type = "text"
     media_url = clean_media_url(body.get("media_url", ""))
     reply_to = clean_reply(body.get("reply_to"))
+    forwarded = bool(body.get("forwarded", False))
+    file_name = ""
+    file_size = 0
+    if msg_type == "document":
+        file_name = clean_file_name(body.get("file_name", "")) or "Document"
+        try:
+            file_size = max(0, min(int(body.get("file_size", 0) or 0), 100 * 1024 * 1024))
+        except (TypeError, ValueError):
+            file_size = 0
+        if not media_url:
+            return jsonify({"error": "Document link is required."}), 400
 
     if not text and not media_url:
         return jsonify({"error": "Message cannot be empty."}), 400
 
     with _DATA_LOCK:
         data = load_data()
-        if user_id in data.get("muted", []) and user_id != ADMIN_ID:
+        if is_muted(data, user_id):
             return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
 
         username = user_display_name(data, user_id)
@@ -550,11 +641,15 @@ def send_message(user_id):
             "type": msg_type,
             "media_url": media_url,
             "reply_to": reply_to,
+            "forwarded": forwarded,
             "reactions": {},
             "read_by": {user_id: username},
             "deleted": False,
             "timestamp": int(time.time() * 1000),
         }
+        if msg_type == "document":
+            msg["file_name"] = file_name
+            msg["file_size"] = file_size
         data.setdefault("messages", []).append(msg)
         trim_messages(data)
         save_data(data)
@@ -653,6 +748,9 @@ def delete_message(user_id, msg_id):
                 m["text"] = "This message was deleted"
                 m["media_url"] = ""
                 m["type"] = "deleted"
+                m.pop("file_name", None)
+                m.pop("file_size", None)
+                m.pop("poll", None)
                 changed = True
                 break
         if changed:
@@ -660,10 +758,291 @@ def delete_message(user_id, msg_id):
     return jsonify({"ok": True})
 
 
+@app.route("/api/messages/<msg_id>/edit", methods=["POST"])
+@login_required
+def edit_message(user_id, msg_id):
+    body = request.get_json(silent=True) or {}
+    new_text = str(body.get("text", "")).strip()[:MAX_TEXT_LEN]
+
+    with _DATA_LOCK:
+        data = load_data()
+        if is_muted(data, user_id):
+            return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
+
+        for m in data.get("messages", []):
+            if m.get("id") != msg_id:
+                continue
+            if m.get("deleted") or m.get("type") not in EDITABLE_TYPES:
+                return jsonify({"error": "This message can't be edited."}), 400
+            if m.get("user_id") != user_id:
+                return jsonify({"error": "You can only edit your own messages."}), 403
+            if int(time.time() * 1000) - int(m.get("timestamp", 0)) > EDIT_WINDOW_MS:
+                return jsonify({"error": "Messages can only be edited within 15 minutes."}), 400
+            if not new_text and not m.get("media_url"):
+                return jsonify({"error": "Message cannot be empty."}), 400
+            m["text"] = new_text
+            m["edited"] = True
+            m["edited_at"] = int(time.time() * 1000)
+            save_data(data)
+            return jsonify({"ok": True, "message": m})
+
+    return jsonify({"error": "Message not found."}), 404
+
+
+@app.route("/api/messages/<msg_id>/forward", methods=["POST"])
+@login_required
+def forward_message(user_id, msg_id):
+    with _DATA_LOCK:
+        data = load_data()
+        if is_muted(data, user_id):
+            return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
+
+        original = None
+        for m in data.get("messages", []):
+            if m.get("id") == msg_id:
+                original = m
+                break
+        if not original or user_id in (original.get("deleted_for") or []):
+            return jsonify({"error": "Message not found."}), 404
+        if (
+            original.get("deleted")
+            or original.get("type") not in FORWARDABLE_TYPES
+            or (original.get("type") == "poll")
+        ):
+            return jsonify({"error": "This message can't be forwarded."}), 400
+
+        username = user_display_name(data, user_id)
+        data.setdefault("users", {})[user_id] = {
+            "username": username,
+            "role": USER_DIRECTORY[user_id]["role"],
+            "last_seen": int(time.time() * 1000),
+            "offline": False,
+        }
+        msg = {
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "username": username,
+            "text": str(original.get("text") or "")[:MAX_TEXT_LEN],
+            "type": original.get("type") if original.get("type") in FORWARDABLE_TYPES else "text",
+            "media_url": original.get("media_url") or "",
+            "reply_to": None,
+            "forwarded": True,
+            "reactions": {},
+            "read_by": {user_id: username},
+            "deleted": False,
+            "timestamp": int(time.time() * 1000),
+        }
+        if msg["type"] == "document":
+            msg["file_name"] = original.get("file_name") or "Document"
+            msg["file_size"] = int(original.get("file_size") or 0)
+        data.setdefault("messages", []).append(msg)
+        trim_messages(data)
+        save_data(data)
+
+    return jsonify({"ok": True, "message": msg})
+
+
+@app.route("/api/messages/<msg_id>/star", methods=["POST"])
+@login_required
+def star_message(user_id, msg_id):
+    with _DATA_LOCK:
+        data = load_data()
+        for m in data.get("messages", []):
+            if m.get("id") == msg_id and user_id not in (m.get("deleted_for") or []):
+                starred = m.setdefault("starred_by", [])
+                if user_id in starred:
+                    starred.remove(user_id)
+                    active = False
+                else:
+                    starred.append(user_id)
+                    active = True
+                save_data(data)
+                return jsonify({"ok": True, "starred": active})
+    return jsonify({"error": "Message not found."}), 404
+
+
+@app.route("/api/messages/<msg_id>/hide", methods=["POST"])
+@login_required
+def hide_message_for_me(user_id, msg_id):
+    with _DATA_LOCK:
+        data = load_data()
+        for m in data.get("messages", []):
+            if m.get("id") == msg_id and m.get("type") != "system":
+                hidden = m.setdefault("deleted_for", [])
+                if user_id not in hidden:
+                    hidden.append(user_id)
+                save_data(data)
+                return jsonify({"ok": True})
+    return jsonify({"error": "Message not found."}), 404
+
+
+@app.route("/api/polls", methods=["POST"])
+@login_required
+def create_poll(user_id):
+    body = request.get_json(silent=True) or {}
+    question = str(body.get("question", "")).strip()[:200]
+    raw_options = body.get("options")
+    options = []
+    if isinstance(raw_options, list):
+        for opt in raw_options[:6]:
+            label = str(opt).strip()[:80]
+            if label:
+                options.append({"id": uuid.uuid4().hex[:8], "text": label})
+
+    if not question:
+        return jsonify({"error": "Poll question is required."}), 400
+    if len(options) < 2:
+        return jsonify({"error": "Add at least two options."}), 400
+
+    with _DATA_LOCK:
+        data = load_data()
+        if is_muted(data, user_id):
+            return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
+
+        username = user_display_name(data, user_id)
+        data.setdefault("users", {})[user_id] = {
+            "username": username,
+            "role": USER_DIRECTORY[user_id]["role"],
+            "last_seen": int(time.time() * 1000),
+            "offline": False,
+        }
+        msg = {
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "username": username,
+            "text": question,
+            "type": "poll",
+            "media_url": "",
+            "reply_to": None,
+            "reactions": {},
+            "read_by": {user_id: username},
+            "deleted": False,
+            "poll": {"question": question, "options": options, "votes": {}},
+            "timestamp": int(time.time() * 1000),
+        }
+        data.setdefault("messages", []).append(msg)
+        trim_messages(data)
+        save_data(data)
+
+    return jsonify({"ok": True, "message": msg})
+
+
+@app.route("/api/messages/<msg_id>/vote", methods=["POST"])
+@login_required
+def vote_poll(user_id, msg_id):
+    body = request.get_json(silent=True) or {}
+    option_id = str(body.get("option_id", "")).strip()[:16]
+
+    with _DATA_LOCK:
+        data = load_data()
+        if is_muted(data, user_id):
+            return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
+
+        for m in data.get("messages", []):
+            if m.get("id") != msg_id or user_id in (m.get("deleted_for") or []):
+                continue
+            if m.get("deleted") or m.get("type") != "poll":
+                return jsonify({"error": "This poll is no longer available."}), 400
+            poll = m.setdefault("poll", {})
+            if not any(o.get("id") == option_id for o in poll.get("options", [])):
+                return jsonify({"error": "Invalid poll option."}), 400
+            votes = poll.setdefault("votes", {})
+            if votes.get(user_id) == option_id:
+                votes.pop(user_id)
+            else:
+                votes[user_id] = option_id
+            save_data(data)
+            return jsonify({"ok": True, "poll": poll})
+
+    return jsonify({"error": "Poll not found."}), 404
+
+
+@app.route("/api/statuses", methods=["POST"])
+@login_required
+def create_status(user_id):
+    body = request.get_json(silent=True) or {}
+    status_type = body.get("type", "text")
+    if status_type not in ("text", "image"):
+        status_type = "text"
+    text = str(body.get("text", "")).strip()[:700]
+    media_url = clean_media_url(body.get("media_url", ""))
+    bg = clean_color(body.get("bg"), "#00a884")
+
+    if status_type == "image" and not media_url:
+        return jsonify({"error": "Choose a photo for your status."}), 400
+    if status_type == "text" and not text:
+        return jsonify({"error": "Status text is required."}), 400
+
+    with _DATA_LOCK:
+        data = load_data()
+        if is_muted(data, user_id):
+            return jsonify({"error": "You have been muted by Safwat. Contact him to be unmuted."}), 403
+
+        username = user_display_name(data, user_id)
+        status_obj = {
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "username": username,
+            "type": status_type,
+            "text": text,
+            "media_url": media_url,
+            "bg": bg,
+            "timestamp": int(time.time() * 1000),
+            "viewed_by": {},
+        }
+        statuses = data.setdefault("statuses", [])
+        statuses.append(status_obj)
+        purge_expired(data)
+        if len(data["statuses"]) > MAX_STATUSES:
+            data["statuses"] = data["statuses"][-MAX_STATUSES:]
+        save_data(data)
+
+    return jsonify({"ok": True, "status": status_obj})
+
+
+@app.route("/api/statuses/<status_id>/view", methods=["POST"])
+@login_required
+def view_status(user_id, status_id):
+    with _DATA_LOCK:
+        data = load_data()
+        for s in data.get("statuses", []):
+            if s.get("id") == status_id and s.get("user_id") != user_id:
+                viewed = s.setdefault("viewed_by", {})
+                if user_id not in viewed:
+                    viewed[user_id] = int(time.time() * 1000)
+                    save_data(data)
+                break
+    return jsonify({"ok": True})
+
+
+@app.route("/api/statuses/<status_id>/delete", methods=["POST"])
+@login_required
+def delete_status(user_id, status_id):
+    with _DATA_LOCK:
+        data = load_data()
+        before = len(data.get("statuses", []))
+        data["statuses"] = [
+            s for s in data.get("statuses", [])
+            if not (s.get("id") == status_id and (s.get("user_id") == user_id or user_id == ADMIN_ID))
+        ]
+        if len(data["statuses"]) != before:
+            save_data(data)
+            return jsonify({"ok": True})
+    return jsonify({"error": "Status not found."}), 404
+
+
 ALLOWED_UPLOAD_TYPES = {
     "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/heic",
     "video/mp4", "video/webm", "video/quicktime", "video/ogg",
     "audio/webm", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/x-m4a",
+    "application/pdf",
+    "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/zip", "application/x-zip-compressed", "application/vnd.rar", "application/x-rar-compressed",
+    "text/plain", "text/csv", "application/rtf", "text/rtf",
 }
 
 
@@ -679,7 +1058,7 @@ def upload_media(_user_id):
 
     content_type = (file.content_type or "").split(";")[0].strip().lower()
     if content_type not in ALLOWED_UPLOAD_TYPES:
-        return jsonify({"error": "Only image, video, and audio files can be uploaded."}), 400
+        return jsonify({"error": "Only photos, videos, audio, and documents can be uploaded."}), 400
 
     if not BLOB_TOKEN:
         return jsonify({
@@ -708,7 +1087,13 @@ def upload_media(_user_id):
             timeout=25,
         )
         resp.raise_for_status()
-        return jsonify({"ok": True, "url": resp.json().get("url"), "content_type": content_type})
+        return jsonify({
+            "ok": True,
+            "url": resp.json().get("url"),
+            "content_type": content_type,
+            "name": base_name[:120],
+            "size": len(payload),
+        })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -751,6 +1136,34 @@ def unpin_message(_user_id):
         data["pinned_message"] = None
         save_data(data)
     return jsonify({"ok": True})
+
+
+@app.route("/api/settings/disappearing", methods=["POST"])
+@admin_required
+def set_disappearing(_user_id):
+    body = request.get_json(silent=True) or {}
+    try:
+        seconds = int(body.get("seconds", 0))
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds not in DISAPPEARING_OPTIONS:
+        return jsonify({"error": "Choose Off, 24 hours, or 7 days."}), 400
+
+    with _DATA_LOCK:
+        data = load_data()
+        data["disappearing"] = seconds
+        data.setdefault("messages", []).append({
+            "id": str(uuid.uuid4()),
+            "user_id": "SYSTEM",
+            "username": "Friends Hub",
+            "text": f"Disappearing messages turned {DISAPPEARING_OPTIONS[seconds]}.",
+            "type": "system",
+            "timestamp": int(time.time() * 1000),
+        })
+        trim_messages(data)
+        save_data(data)
+
+    return jsonify({"ok": True, "seconds": seconds})
 
 
 @app.route("/api/theme", methods=["POST"])
